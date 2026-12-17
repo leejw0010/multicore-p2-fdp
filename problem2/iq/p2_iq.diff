@@ -1,0 +1,1229 @@
+diff --git a/src/cpu/o3/BaseO3CPU.py b/src/cpu/o3/BaseO3CPU.py
+index 3c477c1..c3d9a01 100644
+--- a/src/cpu/o3/BaseO3CPU.py
++++ b/src/cpu/o3/BaseO3CPU.py
+@@ -187,6 +187,29 @@ class BaseO3CPU(BaseCPU):
+     instQueues = VectorParam.IQUnit(IQUnit(), "Vector of IQs")
+     numROBEntries = Param.Unsigned(192, "Number of reorder buffer entries")
+ 
++    # --- Problem 2: issue-queue scheduling model ---
++    iqScheme = Param.String(
++        "stock", "IQ scheduling model: 'stock' (gem5 OoO IQ) or 'ballerino'"
++    )
++    iqEntriesOverride = Param.Unsigned(
++        0, "If nonzero, numEntries of every IQUnit (stock scheme only)"
++    )
++    balSIQEntries = Param.Unsigned(8, "Ballerino: S-IQ entries")
++    balSIQWindow = Param.Unsigned(
++        4, "Ballerino: S-IQ entries examined per cycle (rename width)"
++    )
++    balNumPIQs = Param.Unsigned(3, "Ballerino: number of P-IQs")
++    balPIQEntries = Param.Unsigned(16, "Ballerino: entries per P-IQ")
++    balMDASteering = Param.Bool(
++        True, "Ballerino: memory-dependence-aware steering (Step 2)"
++    )
++    balSharing = Param.Bool(True, "Ballerino: P-IQ sharing (Step 3)")
++    balCoalesce = Param.Unsigned(
++        0,
++        "Proposed sibling coalescing: 0 off, 1 only instead of a steering "
++        "stall, 2 instead of sharing, 3 instead of any new P-IQ",
++    )
++
+     smtNumFetchingThreads = Param.Unsigned(1, "SMT Number of Fetching Threads")
+     smtFetchPolicy = Param.SMTFetchPolicy("RoundRobin", "SMT Fetch policy")
+     smtLSQPolicy = Param.SMTQueuePolicy(
+diff --git a/src/cpu/o3/SConscript b/src/cpu/o3/SConscript
+index 53a022b..bb18467 100755
+--- a/src/cpu/o3/SConscript
++++ b/src/cpu/o3/SConscript
+@@ -61,6 +61,7 @@ if env['CONF']['BUILD_ISA']:
+     Source('fu_pool.cc')
+     Source('iew.cc')
+     Source('inst_queue.cc')
++    Source('inst_queue_bal.cc')
+     Source('lsq.cc')
+     Source('lsq_unit.cc')
+     Source('mem_dep_unit.cc')
+diff --git a/src/cpu/o3/dyn_inst.hh b/src/cpu/o3/dyn_inst.hh
+index f0c14fb..93dce82 100644
+--- a/src/cpu/o3/dyn_inst.hh
++++ b/src/cpu/o3/dyn_inst.hh
+@@ -827,6 +827,16 @@ class DynInst : public ExecContext, public RefCounted
+     /** Pointer to the IQ storing the instruction */
+     IQUnit *iq = nullptr;
+ 
++    /** @{ Problem 2 (Ballerino scheduler model) state.
++     *  balQ: -1 not in a FIFO, 0 in the S-IQ, k >= 1 in P-IQ k-1. */
++    int8_t balQ = -1;
++    int8_t balPart = 0;
++    bool balReady = false;      // issue request raised
++    bool balReserved = false;   // a consumer was steered behind this inst
++    bool balNonSpec = false;
++    DynInstPtr balMemProd;      // predicted producer store (store sets)
++    /** @} */
++
+     //Load / Store Queue Functions
+     //-----------------------
+     /** Sets this instruction as a entry the LSQ. */
+diff --git a/src/cpu/o3/inst_queue.cc b/src/cpu/o3/inst_queue.cc
+index dd26eca..c261605 100644
+--- a/src/cpu/o3/inst_queue.cc
++++ b/src/cpu/o3/inst_queue.cc
+@@ -150,6 +150,17 @@ IQUnit::resetState()
+     }
+ }
+ 
++void
++IQUnit::overrideEntries(unsigned n)
++{
++    _numEntries = n;
++    _freeEntries = n;
++    for (ThreadID tid = 0; tid < numThreads; tid++) {
++        maxEntries[tid] =
++            iqPolicy == SMTQueuePolicy::Partitioned ? n / numThreads : n;
++    }
++}
++
+ void
+ IQUnit::resetEntries()
+ {
+@@ -229,7 +240,8 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
+       totalWidth(params.issueWidth),
+       commitToIEWDelay(params.commitToIEWDelay),
+       iqStats(cpu, totalWidth),
+-      iqIOStats(cpu)
++      iqIOStats(cpu),
++      balStats(cpu, params)
+ {
+     const auto &reg_classes = params.isa[0]->regClasses();
+     // Set the number of total physical registers
+@@ -255,6 +267,8 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
+         memDepUnit[tid].setIQ(this);
+     }
+ 
++    balInit(params);
++
+     resetState();
+ }
+ 
+@@ -525,6 +539,9 @@ InstructionQueue::resetState()
+     blockedMemInsts.clear();
+     retryMemInsts.clear();
+     wbOutstanding = 0;
++
++    if (balOn)
++        balReset();
+ }
+ 
+ void
+@@ -579,6 +596,8 @@ InstructionQueue::takeOverFrom()
+ unsigned
+ InstructionQueue::numFreeEntries()
+ {
++    if (balOn)
++        return balFreeEntries();
+     unsigned free_entries = 0;
+     for (auto iq : iqs) {
+         free_entries += iq->numFreeEntries();
+@@ -589,6 +608,8 @@ InstructionQueue::numFreeEntries()
+ unsigned
+ InstructionQueue::numFreeEntries(ThreadID tid)
+ {
++    if (balOn)
++        return balFreeEntries();
+     unsigned free_entries = 0;
+     for (auto iq : iqs) {
+         free_entries += iq->numFreeEntries(tid);
+@@ -611,18 +632,24 @@ InstructionQueue::numFreeEntries(const DynInstPtr &inst)
+ bool
+ InstructionQueue::isFull()
+ {
++    if (balOn)
++        return balSIQFull();
+     return numFreeEntries() == 0;
+ }
+ 
+ bool
+ InstructionQueue::isFull(ThreadID tid)
+ {
++    if (balOn)
++        return balSIQFull();
+     return numFreeEntries(tid) == 0;
+ }
+ 
+ bool
+ InstructionQueue::isFull(const DynInstPtr &inst)
+ {
++    if (balOn)
++        return balSIQFull();
+     return numFreeEntries(inst) == 0;
+ }
+ 
+@@ -639,6 +666,9 @@ InstructionQueue::allFUPools()
+ bool
+ InstructionQueue::hasReadyInsts()
+ {
++    if (balOn)
++        return balDirty;
++
+     if (!listOrder.empty()) {
+         return true;
+     }
+@@ -687,6 +717,9 @@ InstructionQueue::insert(const DynInstPtr &new_inst)
+     assert(iq);
+     iq->insert(new_inst);
+ 
++    if (balOn)
++        balEnqueue(new_inst);
++
+     // Look through its source registers (physical regs), and mark any
+     // dependencies.
+     addToDependents(new_inst);
+@@ -731,6 +764,11 @@ InstructionQueue::insertNonSpec(const DynInstPtr &new_inst)
+     assert(iq);
+     iq->insert(new_inst);
+ 
++    if (balOn) {
++        new_inst->balNonSpec = true;
++        balEnqueue(new_inst);
++    }
++
+     // Have this instruction set itself as the producer of its destination
+     // register(s).
+     addToProducers(new_inst);
+@@ -851,6 +889,11 @@ InstructionQueue::scheduleReadyInsts()
+     DPRINTF(IQ, "Attempting to schedule ready instructions from "
+             "the IQ.\n");
+ 
++    if (balOn) {
++        balSchedule();
++        return;
++    }
++
+     IssueStruct *i2e_info = issueToExecuteQueue->access(0);
+ 
+     DynInstPtr mem_inst;
+@@ -1163,6 +1206,8 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
+         // been woken up.
+         assert(dependGraph.empty(dest_reg->flatIndex()));
+         dependGraph.clearInst(dest_reg->flatIndex());
++        if (balOn)
++            balProducer[dest_reg->flatIndex()] = nullptr;
+ 
+         // Mark the scoreboard as having that register ready.
+         regScoreboard[dest_reg->flatIndex()] = true;
+@@ -1177,6 +1222,11 @@ InstructionQueue::addReadyMemInst(const DynInstPtr &ready_inst)
+ 
+     assert(op_class < Num_OpClasses);
+ 
++    if (balOn) {
++        balMarkReady(ready_inst);
++        return;
++    }
++
+     readyInsts[op_class].push(ready_inst);
+ 
+     // Will need to reorder the list if either a queue is not on the list,
+@@ -1302,6 +1352,9 @@ InstructionQueue::squash(ThreadID tid)
+ 
+     doSquash(tid);
+ 
++    if (balOn)
++        balSquash(tid);
++
+     // Also tell the memory dependence unit to squash.
+     memDepUnit[tid].squash(squashedSeqNum[tid], tid);
+ }
+@@ -1437,6 +1490,8 @@ InstructionQueue::doSquash(ThreadID tid)
+             }
+             assert(dependGraph.empty(dest_reg->flatIndex()));
+             dependGraph.clearInst(dest_reg->flatIndex());
++            if (balOn)
++                balProducer[dest_reg->flatIndex()] = nullptr;
+         }
+         instList[tid].erase(squash_it--);
+         ++iqStats.squashedInstsExamined;
+@@ -1526,6 +1581,8 @@ InstructionQueue::addToProducers(const DynInstPtr &new_inst)
+         }
+ 
+         dependGraph.setInst(dest_reg->flatIndex(), new_inst);
++        if (balOn)
++            balProducer[dest_reg->flatIndex()] = new_inst;
+ 
+         // Mark the scoreboard to say it's not yet ready.
+         regScoreboard[dest_reg->flatIndex()] = false;
+@@ -1559,6 +1616,11 @@ InstructionQueue::addIfReady(const DynInstPtr &inst)
+                 "the ready list, PC %s opclass:%i [sn:%llu].\n",
+                 inst->pcState(), op_class, inst->seqNum);
+ 
++        if (balOn) {
++            balMarkReady(inst);
++            return;
++        }
++
+         readyInsts[op_class].push(inst);
+ 
+         // Will need to reorder the list if either a queue is not on the list,
+diff --git a/src/cpu/o3/inst_queue.hh b/src/cpu/o3/inst_queue.hh
+index 844521c..aec6d29 100644
+--- a/src/cpu/o3/inst_queue.hh
++++ b/src/cpu/o3/inst_queue.hh
+@@ -42,6 +42,7 @@
+ #ifndef __CPU_O3_INST_QUEUE_HH__
+ #define __CPU_O3_INST_QUEUE_HH__
+ 
++#include <deque>
+ #include <list>
+ #include <map>
+ #include <queue>
+@@ -120,6 +121,9 @@ class IQUnit : public SimObject
+     /** Resets max entries for all threads. */
+     void resetEntries();
+ 
++    /** Problem 2: replace the capacity given by the numEntries param. */
++    void overrideEntries(unsigned n);
++
+     /** Sets active threads list. */
+     void setActiveThreads(std::list<ThreadID> *at_ptr);
+ 
+@@ -633,6 +637,91 @@ class InstructionQueue
+         statistics::Scalar fpAluAccesses;
+         statistics::Scalar vecAluAccesses;
+     } iqIOStats;
++
++    // ------------------------------------------------------------------
++    // Problem 2: Ballerino scheduler model (inst_queue_bal.cc).
++    // S-IQ (speculative in-order IQ) in front of clustered P-IQs
++    // (Jeong et al., "Reconstructing Out-of-Order Issue Queue", MICRO'22).
++    // gem5's dependency graph still tracks readiness; this model restricts
++    // which ready instructions may issue (FIFO heads / S-IQ window) and
++    // where dispatch back-pressure comes from (S-IQ capacity).
++    // ------------------------------------------------------------------
++  public:
++    bool balEnabled() const { return balOn; }
++
++  private:
++    /** One FIFO partition of a P-IQ (the whole P-IQ in normal mode). */
++    struct BalPart
++    {
++        std::deque<DynInstPtr> q;
++        unsigned base = 0;     // first physical entry of the partition
++        unsigned cap = 0;      // entries of the partition
++        unsigned headPos = 0;  // physical entry of the head
++        // Proposed: wakeup tag of a sibling group (-1: none)
++        int anchorReg = -1;
++    };
++
++    struct BalPIQ
++    {
++        BalPart part[2];
++        bool sharing = false;
++        int active = 0;
++    };
++
++    bool balOn = false;
++    bool balDirty = false;
++    unsigned balSIQEntries = 0;
++    unsigned balSIQWindow = 0;
++    unsigned balPIQEntries = 0;
++    bool balMDA = true;
++    bool balSharing = true;
++    unsigned balCoalesce = 0;
++
++    std::deque<DynInstPtr> balSIQ;
++    std::vector<BalPIQ> balPIQs;
++    /** Issued memory instructions that must issue again (oldest first). */
++    std::list<DynInstPtr> balReplay;
++    /** In-flight producer of each physical register. */
++    std::vector<DynInstPtr> balProducer;
++
++    void balInit(const BaseO3CPUParams &params);
++    void balReset();
++    unsigned balFreeEntries() const;
++    bool balSIQFull() const { return balSIQ.size() >= balSIQEntries; }
++    void balEnqueue(const DynInstPtr &inst);
++    void balMarkReady(const DynInstPtr &inst);
++    void balSchedule();
++    bool balTryIssue(const DynInstPtr &inst, IssueStruct *i2e_info);
++    bool balSteer(const DynInstPtr &inst, bool ready);
++    void balAppend(const DynInstPtr &inst, int q, int p);
++    void balPopHead(int q, int p);
++    void balNormalize(int q);
++    bool balShareable(const BalPIQ &piq) const;
++    void balSquash(ThreadID tid);
++    /** Unready source registers of inst; returns the count. */
++    int balUnreadySrcs(const DynInstPtr &inst, int &first_reg) const;
++    int balFindSiblingGroup(const DynInstPtr &inst, int reg, int &part);
++    bool balAnchorable(const DynInstPtr &inst, int n_unready, int reg) const;
++
++    struct BalStats : public statistics::Group
++    {
++        BalStats(CPU *cpu, const BaseO3CPUParams &params);
++        statistics::Scalar cycles;
++        statistics::Vector issued;
++        statistics::Vector steer;
++        statistics::Vector allocCause;
++        statistics::Vector siqStall;
++        statistics::Scalar siqBlockedReady;
++        statistics::Scalar siqBlockedInsts;
++        statistics::Vector piqHead;
++        statistics::Scalar piqInactiveReady;
++        statistics::Scalar piqHolReady;
++        statistics::Vector coalesceOpp;
++        statistics::Scalar shareActivations;
++        statistics::Distribution occupancy;
++        statistics::Distribution partsInUse;
++        statistics::Scalar replayed;
++    } balStats;
+ };
+ 
+ } // namespace o3
+diff --git a/src/cpu/o3/inst_queue_bal.cc b/src/cpu/o3/inst_queue_bal.cc
+new file mode 100644
+index 0000000..3e76f94
+--- /dev/null
++++ b/src/cpu/o3/inst_queue_bal.cc
+@@ -0,0 +1,818 @@
++/*
++ * Problem 2: Ballerino issue-queue scheduling model for the gem5 O3 CPU.
++ *
++ * Models the scheduler of I. Jeong et al., "Reconstructing Out-of-Order
++ * Issue Queue", MICRO 2022: one speculative in-order IQ (S-IQ) in front of
++ * clustered in-order P-IQs, with register-dependence steering (Step 1),
++ * memory-dependence-aware steering (Step 2) and P-IQ sharing (Step 3).
++ *
++ * Modelling scope (differences from the paper are deliberate and listed):
++ *  - Readiness is still tracked by gem5's dependency graph; this file only
++ *    restricts which ready instructions may issue (P-IQ heads and the
++ *    S-IQ window) and makes dispatch back-pressure come from the S-IQ.
++ *  - gem5 has no issue ports. Grants are limited by issueWidth and by the
++ *    FU pool, exactly as in the stock scheduler.
++ *  - The S-IQ sits after rename (gem5 renames before dispatch); the paper
++ *    renames at the S-IQ head.
++ *  - The S-IQ is a strict FIFO: an instruction leaves it only after all
++ *    older S-IQ instructions were issued or steered.
++ *  - Memory instructions that gem5 re-issues (blocked cache, deferred
++ *    translation, rescheduling) have already left their FIFO; they wait in
++ *    a replay list that has the highest issue priority, oldest first.
++ *
++ * Proposed extension (balCoalesce > 0), "sibling coalescing": instructions
++ * that wait for the same single pending register and nothing else are
++ * steered into one P-IQ partition instead of one partition each.
++ */
++
++#include <algorithm>
++#include <string>
++
++#include "base/logging.hh"
++#include "cpu/o3/cpu.hh"
++#include "cpu/o3/dyn_inst.hh"
++#include "cpu/o3/fu_pool.hh"
++#include "cpu/o3/iew.hh"
++#include "cpu/o3/inst_queue.hh"
++#include "cpu/o3/limits.hh"
++#include "debug/IQ.hh"
++#include "enums/OpClass.hh"
++#include "params/BaseO3CPU.hh"
++#include "params/IQUnit.hh"
++#include "sim/core.hh"
++
++namespace gem5
++{
++
++namespace o3
++{
++
++namespace
++{
++
++// balStats.issued
++enum { IssReplay, IssPIQ, IssSIQ, NumIss };
++// balStats.steer
++enum { StMDep, StRDep, StAllocEmpty, StAllocShare, StCoalesce, NumSt };
++// balStats.allocCause: why a new partition was needed
++enum { AcNoProducer, AcChainSplit, AcTargetFull, AcReadyNotGranted, NumAc };
++// balStats.siqStall
++enum { SsNotReady, SsReadyNotGranted, NumSs };
++// balStats.piqHead: state of the examined head of each P-IQ, per cycle
++enum
++{
++    PhEmpty, PhIssue, PhStallLoad, PhStallReg, PhStallMem, PhStallNonSpec,
++    PhStallRsc, PhSquashed, NumPh
++};
++// balStats.coalesceOpp: a sibling group existed when a new partition was
++// needed and ...
++enum { CoEmptyAvail, CoShareAvail, CoWouldStall, NumCo };
++
++} // anonymous namespace
++
++InstructionQueue::BalStats::BalStats(CPU *cpu, const BaseO3CPUParams &params)
++    : statistics::Group(cpu, "bal"),
++      ADD_STAT(cycles, statistics::units::Cycle::get(),
++               "Scheduler invocations (active IEW cycles)"),
++      ADD_STAT(issued, statistics::units::Count::get(),
++               "Instructions issued, by source"),
++      ADD_STAT(steer, statistics::units::Count::get(),
++               "S-IQ instructions steered to a P-IQ, by rule"),
++      ADD_STAT(allocCause, statistics::units::Count::get(),
++               "Why a steered instruction needed a new partition"),
++      ADD_STAT(siqStall, statistics::units::Cycle::get(),
++               "Cycles the S-IQ head could be neither issued nor steered"),
++      ADD_STAT(siqBlockedReady, statistics::units::Count::get(),
++               "Ready S-IQ instructions behind a stalled head (inst-cycles)"),
++      ADD_STAT(siqBlockedInsts, statistics::units::Count::get(),
++               "S-IQ instructions behind a stalled head (inst-cycles)"),
++      ADD_STAT(piqHead, statistics::units::Count::get(),
++               "State of the examined head, per P-IQ per cycle"),
++      ADD_STAT(piqInactiveReady, statistics::units::Count::get(),
++               "Shared P-IQ cycles with a ready head in the other partition"),
++      ADD_STAT(piqHolReady, statistics::units::Count::get(),
++               "Ready P-IQ instructions that are not at a head (inst-cycles)"),
++      ADD_STAT(coalesceOpp, statistics::units::Count::get(),
++               "New-partition requests that matched a sibling group"),
++      ADD_STAT(shareActivations, statistics::units::Count::get(),
++               "Times a P-IQ entered sharing mode"),
++      ADD_STAT(occupancy, statistics::units::Count::get(),
++               "Instructions in the S-IQ and P-IQs, per cycle"),
++      ADD_STAT(partsInUse, statistics::units::Count::get(),
++               "Non-empty P-IQ partitions, per cycle"),
++      ADD_STAT(replayed, statistics::units::Count::get(),
++               "Memory instructions queued for re-issue")
++{
++    using namespace statistics;
++    cycles.flags(nozero);
++    siqBlockedReady.flags(nozero);
++    siqBlockedInsts.flags(nozero);
++    piqInactiveReady.flags(nozero);
++    piqHolReady.flags(nozero);
++    shareActivations.flags(nozero);
++    replayed.flags(nozero);
++
++    issued.init(NumIss).flags(total | nozero);
++    issued.subname(IssReplay, "replay");
++    issued.subname(IssPIQ, "piq");
++    issued.subname(IssSIQ, "siq");
++
++    steer.init(NumSt).flags(total | nozero);
++    steer.subname(StMDep, "mdep");
++    steer.subname(StRDep, "rdep");
++    steer.subname(StAllocEmpty, "allocEmpty");
++    steer.subname(StAllocShare, "allocShare");
++    steer.subname(StCoalesce, "coalesce");
++
++    allocCause.init(NumAc).flags(total | nozero);
++    allocCause.subname(AcNoProducer, "noProducerInPIQ");
++    allocCause.subname(AcChainSplit, "chainSplit");
++    allocCause.subname(AcTargetFull, "targetFull");
++    allocCause.subname(AcReadyNotGranted, "readyNotGranted");
++
++    siqStall.init(NumSs).flags(total | nozero);
++    siqStall.subname(SsNotReady, "headNotReady");
++    siqStall.subname(SsReadyNotGranted, "headReadyNotGranted");
++
++    piqHead.init(NumPh).flags(total | nozero);
++    piqHead.subname(PhEmpty, "empty");
++    piqHead.subname(PhIssue, "issue");
++    piqHead.subname(PhStallLoad, "stallLoad");
++    piqHead.subname(PhStallReg, "stallReg");
++    piqHead.subname(PhStallMem, "stallMem");
++    piqHead.subname(PhStallNonSpec, "stallNonSpec");
++    piqHead.subname(PhStallRsc, "stallRsc");
++    piqHead.subname(PhSquashed, "squashed");
++
++    coalesceOpp.init(NumCo).flags(total | nozero);
++    coalesceOpp.subname(CoEmptyAvail, "emptyAvail");
++    coalesceOpp.subname(CoShareAvail, "shareAvail");
++    coalesceOpp.subname(CoWouldStall, "wouldStall");
++
++    const unsigned cap =
++        params.balSIQEntries + params.balNumPIQs * params.balPIQEntries;
++    occupancy.init(0, cap, 4).flags(nozero);
++    partsInUse.init(0, 2 * params.balNumPIQs, 1).flags(nozero);
++}
++
++void
++InstructionQueue::balInit(const BaseO3CPUParams &params)
++{
++    const std::string &scheme = params.iqScheme;
++
++    if (scheme == "stock") {
++        if (params.iqEntriesOverride) {
++            for (auto iq : iqs)
++                iq->overrideEntries(params.iqEntriesOverride);
++        }
++        return;
++    }
++
++    fatal_if(scheme != "ballerino", "Unknown iqScheme '%s'", scheme);
++    fatal_if(numThreads != 1, "The Ballerino model does not support SMT");
++    fatal_if(iqs.size() != 1, "The Ballerino model needs one IQUnit");
++    fatal_if(params.balPIQEntries < 2 || params.balPIQEntries % 2,
++             "balPIQEntries must be even");
++    fatal_if(params.balNumPIQs < 1 || params.balNumPIQs > 100,
++             "balNumPIQs out of range");
++    fatal_if(params.balSIQEntries < 1 || params.balSIQWindow < 1,
++             "S-IQ size and window must be positive");
++
++    balOn = true;
++    balSIQEntries = params.balSIQEntries;
++    balSIQWindow = params.balSIQWindow;
++    balPIQEntries = params.balPIQEntries;
++    balMDA = params.balMDASteering;
++    balSharing = params.balSharing;
++    balCoalesce = params.balCoalesce;
++
++    balPIQs.resize(params.balNumPIQs);
++    balProducer.resize(numPhysRegs);
++
++    // Capacity is enforced by the FIFOs; the IQUnit only keeps the
++    // instruction's FU pool, so its entry counter must never bind.
++    for (auto iq : iqs)
++        iq->overrideEntries(1u << 30);
++}
++
++void
++InstructionQueue::balReset()
++{
++    balSIQ.clear();
++    balReplay.clear();
++    for (auto &piq : balPIQs) {
++        piq = BalPIQ();
++        piq.part[0].cap = balPIQEntries;
++    }
++    std::fill(balProducer.begin(), balProducer.end(), nullptr);
++    balDirty = false;
++}
++
++unsigned
++InstructionQueue::balFreeEntries() const
++{
++    unsigned used = balSIQ.size();
++    for (const auto &piq : balPIQs)
++        used += piq.part[0].q.size() + piq.part[1].q.size();
++    const unsigned cap = balSIQEntries + balPIQs.size() * balPIQEntries;
++    return used >= cap ? 0 : cap - used;
++}
++
++void
++InstructionQueue::balEnqueue(const DynInstPtr &inst)
++{
++    assert(!balSIQFull());
++    inst->balQ = 0;
++    inst->balPart = 0;
++    inst->balReady = false;
++    balSIQ.push_back(inst);
++    balDirty = true;
++}
++
++void
++InstructionQueue::balMarkReady(const DynInstPtr &inst)
++{
++    if (inst->isSquashed())
++        return;
++
++    balDirty = true;
++
++    if (inst->balQ >= 0) {
++        // Still in the S-IQ or a P-IQ: raise its issue request.
++        inst->balReady = true;
++        return;
++    }
++
++    // Already left its FIFO (a memory instruction to be issued again).
++    if (inst->balReady)
++        return;
++    inst->balReady = true;
++    auto it = balReplay.begin();
++    while (it != balReplay.end() && (*it)->seqNum < inst->seqNum)
++        ++it;
++    balReplay.insert(it, inst);
++    ++balStats.replayed;
++}
++
++bool
++InstructionQueue::balTryIssue(const DynInstPtr &issuing_inst,
++                              IssueStruct *i2e_info)
++{
++    // Same steps as the stock scheduleReadyInsts() for one instruction.
++    OpClass op_class = issuing_inst->opClass();
++
++    if (issuing_inst->isFloating()) {
++        iqIOStats.fpInstQueueReads++;
++    } else if (issuing_inst->isVector()) {
++        iqIOStats.vecInstQueueReads++;
++    } else {
++        iqIOStats.intInstQueueReads++;
++    }
++
++    int idx = FUPool::NoNeedFU;
++    Cycles op_latency = Cycles(1);
++    ThreadID tid = issuing_inst->threadNumber;
++
++    IQUnit *iq = issuing_inst->iq;
++    assert(iq);
++    auto fu_pool = iq->fuPool();
++    if (op_class != No_OpClass) {
++        idx = fu_pool->getUnit(op_class);
++        if (issuing_inst->isFloating()) {
++            iqIOStats.fpAluAccesses++;
++        } else if (issuing_inst->isVector()) {
++            iqIOStats.vecAluAccesses++;
++        } else {
++            iqIOStats.intAluAccesses++;
++        }
++        if (idx > FUPool::NoFreeFU) {
++            op_latency = fu_pool->getOpLatency(op_class);
++        }
++    }
++
++    if (!(idx > FUPool::NoFreeFU || idx == FUPool::NoNeedFU ||
++          idx == FUPool::NoCapableFU)) {
++        assert(idx == FUPool::NoFreeFU);
++        iqStats.statFuBusy[op_class]++;
++        iqStats.fuBusy[tid]++;
++        return false;
++    }
++
++    if (op_latency == Cycles(1)) {
++        i2e_info->size++;
++        instsToExecute.push_back(issuing_inst);
++
++        if (idx >= 0)
++            fu_pool->freeUnitNextCycle(idx);
++
++        if (idx == FUPool::NoCapableFU)
++            issuing_inst->setNoCapableFU();
++    } else {
++        assert(idx != FUPool::NoCapableFU);
++        bool pipelined = fu_pool->isPipelined(op_class);
++        ++wbOutstanding;
++        auto execution = new FUCompletion(issuing_inst, fu_pool, idx, this);
++
++        cpu->schedule(execution, cpu->clockEdge(Cycles(op_latency - 1)));
++
++        if (!pipelined) {
++            execution->setFreeFU();
++        } else {
++            fu_pool->freeUnitNextCycle(idx);
++        }
++    }
++
++    DPRINTF(IQ, "Thread %i: Issuing instruction PC %s [sn:%llu]\n",
++            tid, issuing_inst->pcState(), issuing_inst->seqNum);
++
++    issuing_inst->setIssued();
++
++#if TRACING_ON
++    issuing_inst->issueTick = curTick() - issuing_inst->fetchTick;
++#endif
++
++    if (issuing_inst->firstIssue == -1)
++        issuing_inst->firstIssue = curTick();
++
++    if (!issuing_inst->isMemRef()) {
++        issuing_inst->clearInIQ();
++    } else {
++        memDepUnit[tid].issue(issuing_inst);
++    }
++
++    iqStats.issuedInstType[tid][op_class]++;
++
++    issuing_inst->balQ = -1;
++    issuing_inst->balReady = false;
++    issuing_inst->balMemProd = nullptr;
++    return true;
++}
++
++int
++InstructionQueue::balUnreadySrcs(const DynInstPtr &inst, int &first_reg) const
++{
++    int n = 0;
++    first_reg = -1;
++    for (int i = 0; i < inst->numSrcRegs(); i++) {
++        PhysRegIdPtr reg = inst->renamedSrcIdx(i);
++        if (reg->isAlwaysReady() || inst->readySrcIdx(i))
++            continue;
++        const int flat = reg->flatIndex();
++        if (regScoreboard[flat])
++            continue;
++        if (n > 0 && flat == first_reg)
++            continue;
++        if (n == 0)
++            first_reg = flat;
++        ++n;
++    }
++    return n;
++}
++
++bool
++InstructionQueue::balAnchorable(const DynInstPtr &inst, int n_unready,
++                                int reg) const
++{
++    // The instruction waits for exactly one pending register and nothing
++    // else: all members of a sibling group become ready together.
++    return n_unready == 1 && reg >= 0 && !inst->balNonSpec &&
++           !inst->balMemProd;
++}
++
++int
++InstructionQueue::balFindSiblingGroup(const DynInstPtr &inst, int reg,
++                                      int &part)
++{
++    for (int q = 0; q < (int)balPIQs.size(); q++) {
++        for (int p = 0; p < 2; p++) {
++            const BalPart &bp = balPIQs[q].part[p];
++            if (bp.anchorReg == reg && !bp.q.empty() &&
++                bp.q.size() < bp.cap) {
++                part = p;
++                return q;
++            }
++        }
++    }
++    return -1;
++}
++
++bool
++InstructionQueue::balShareable(const BalPIQ &piq) const
++{
++    if (piq.sharing || piq.part[0].q.empty())
++        return false;
++    // Head and tail must lie in the same physical half of the queue.
++    const unsigned half = balPIQEntries / 2;
++    const BalPart &bp = piq.part[0];
++    return bp.headPos / half == (bp.headPos + bp.q.size() - 1) / half;
++}
++
++void
++InstructionQueue::balAppend(const DynInstPtr &inst, int q, int p)
++{
++    BalPart &bp = balPIQs[q].part[p];
++    assert(bp.q.size() < bp.cap);
++    if (!bp.q.empty())
++        bp.q.back()->balReserved = true;
++    bp.q.push_back(inst);
++    inst->balQ = q + 1;
++    inst->balPart = p;
++    inst->balReserved = false;
++}
++
++void
++InstructionQueue::balNormalize(int q)
++{
++    BalPIQ &piq = balPIQs[q];
++    if (!piq.sharing) {
++        if (piq.part[0].q.empty())
++            piq.part[0].anchorReg = -1;
++        return;
++    }
++    if (!piq.part[0].q.empty() && !piq.part[1].q.empty())
++        return;
++
++    // A partition drained: back to normal mode with the surviving chain.
++    if (piq.part[0].q.empty() && !piq.part[1].q.empty()) {
++        std::swap(piq.part[0], piq.part[1]);
++        for (auto &inst : piq.part[0].q)
++            inst->balPart = 0;
++    }
++    piq.part[1] = BalPart();
++    piq.part[0].base = 0;
++    piq.part[0].cap = balPIQEntries;
++    if (piq.part[0].q.empty())
++        piq.part[0].anchorReg = -1;
++    piq.sharing = false;
++    piq.active = 0;
++}
++
++void
++InstructionQueue::balPopHead(int q, int p)
++{
++    BalPart &bp = balPIQs[q].part[p];
++    assert(!bp.q.empty());
++    bp.q.pop_front();
++    bp.headPos = bp.base + ((bp.headPos - bp.base + 1) % bp.cap);
++    balNormalize(q);
++}
++
++bool
++InstructionQueue::balSteer(const DynInstPtr &inst, bool ready)
++{
++    int first_reg = -1;
++    const int n_unready = balUnreadySrcs(inst, first_reg);
++    int cause = AcNoProducer;
++
++    if (ready) {
++        // Case 3 of the paper: ready, but its issue request was not
++        // granted. It becomes the head of a new partition.
++        cause = AcReadyNotGranted;
++    } else {
++        DynInstPtr target;
++        int rule = StRDep;
++
++        // Step 2: a predicted producer store overrides the R-dependence.
++        if (balMDA && inst->balMemProd) {
++            const DynInstPtr &prod = inst->balMemProd;
++            if (prod->balQ >= 1 && !prod->isSquashed()) {
++                cause = AcChainSplit;
++                if (!prod->balReserved) {
++                    target = prod;
++                    rule = StMDep;
++                }
++            }
++        }
++
++        // Step 1: follow the youngest producer that is still the tail of
++        // a P-IQ partition.
++        if (!target) {
++            for (int i = 0; i < inst->numSrcRegs(); i++) {
++                PhysRegIdPtr reg = inst->renamedSrcIdx(i);
++                if (reg->isAlwaysReady() || inst->readySrcIdx(i))
++                    continue;
++                const int flat = reg->flatIndex();
++                if (regScoreboard[flat])
++                    continue;
++                const DynInstPtr &prod = balProducer[flat];
++                if (!prod || prod->balQ < 1 || prod->isSquashed())
++                    continue;
++                cause = AcChainSplit;
++                if (prod->balReserved)
++                    continue;
++                if (!target || prod->seqNum > target->seqNum)
++                    target = prod;
++            }
++        }
++
++        if (target) {
++            const int q = target->balQ - 1;
++            const int p = target->balPart;
++            BalPart &bp = balPIQs[q].part[p];
++            assert(!bp.q.empty() && bp.q.back() == target);
++            if (bp.q.size() < bp.cap) {
++                balAppend(inst, q, p);
++                // A dependent joined: no longer a pure sibling group.
++                bp.anchorReg = -1;
++                ++balStats.steer[rule];
++                return true;
++            }
++            cause = AcTargetFull;
++        }
++    }
++
++    // A new partition is needed.
++    int empty_q = -1, share_q = -1;
++    for (int q = 0; q < (int)balPIQs.size(); q++) {
++        const BalPIQ &piq = balPIQs[q];
++        if (empty_q < 0 && !piq.sharing && piq.part[0].q.empty())
++            empty_q = q;
++        if (share_q < 0 && balSharing && balShareable(piq))
++            share_q = q;
++    }
++
++    const bool anchorable =
++        !ready && balAnchorable(inst, n_unready, first_reg);
++    int sib_p = 0;
++    const int sib_q =
++        anchorable ? balFindSiblingGroup(inst, first_reg, sib_p) : -1;
++
++    if (sib_q >= 0) {
++        ++balStats.coalesceOpp[empty_q >= 0 ? CoEmptyAvail :
++                               share_q >= 0 ? CoShareAvail : CoWouldStall];
++        if (balCoalesce == 3 || (balCoalesce == 2 && empty_q < 0) ||
++            (balCoalesce == 1 && empty_q < 0 && share_q < 0)) {
++            balAppend(inst, sib_q, sib_p);
++            ++balStats.steer[StCoalesce];
++            return true;
++        }
++    }
++
++    if (empty_q >= 0) {
++        balAppend(inst, empty_q, 0);
++        balPIQs[empty_q].part[0].anchorReg = anchorable ? first_reg : -1;
++        ++balStats.steer[StAllocEmpty];
++        ++balStats.allocCause[cause];
++        return true;
++    }
++
++    if (share_q >= 0) {
++        // Step 3: split the P-IQ into two half-size FIFOs.
++        BalPIQ &piq = balPIQs[share_q];
++        const unsigned half = balPIQEntries / 2;
++        const unsigned h = piq.part[0].headPos / half;
++        piq.part[0].base = h * half;
++        piq.part[0].cap = half;
++        piq.part[1] = BalPart();
++        piq.part[1].base = (1 - h) * half;
++        piq.part[1].cap = half;
++        piq.part[1].headPos = piq.part[1].base;
++        piq.sharing = true;
++        balAppend(inst, share_q, 1);
++        piq.part[1].anchorReg = anchorable ? first_reg : -1;
++        ++balStats.steer[StAllocShare];
++        ++balStats.allocCause[cause];
++        ++balStats.shareActivations;
++        return true;
++    }
++
++    return false;
++}
++
++void
++InstructionQueue::balSchedule()
++{
++    IssueStruct *i2e_info = issueToExecuteQueue->access(0);
++
++    DynInstPtr mem_inst;
++    while ((mem_inst = getDeferredMemInstToExecute())) {
++        addReadyMemInst(mem_inst);
++    }
++    while ((mem_inst = getBlockedMemInstToExecute())) {
++        addReadyMemInst(mem_inst);
++    }
++
++    ++balStats.cycles;
++
++    int total_issued = 0;
++    bool progress = false;  // FIFO state changed this cycle
++    bool pending = false;   // a raised issue request was not served
++
++    // Per-cycle occupancy statistics (before this cycle's issue).
++    {
++        unsigned used = balSIQ.size(), parts = 0;
++        for (const auto &piq : balPIQs) {
++            for (int p = 0; p < 2; p++) {
++                const auto &dq = piq.part[p].q;
++                if (dq.empty())
++                    continue;
++                ++parts;
++                used += dq.size();
++                for (size_t i = 1; i < dq.size(); i++) {
++                    if (dq[i]->balReady)
++                        ++balStats.piqHolReady;
++                }
++            }
++        }
++        balStats.occupancy.sample(used);
++        balStats.partsInUse.sample(parts);
++    }
++
++    // 0. Re-issue requests of memory instructions, oldest first.
++    for (auto it = balReplay.begin(); it != balReplay.end();) {
++        DynInstPtr inst = *it;
++        if (inst->isSquashed()) {
++            inst->balReady = false;
++            it = balReplay.erase(it);
++            ++iqStats.squashedInstsIssued;
++            continue;
++        }
++        if (total_issued >= totalWidth) {
++            pending = true;
++            break;
++        }
++        if (balTryIssue(inst, i2e_info)) {
++            ++total_issued;
++            ++balStats.issued[IssReplay];
++            it = balReplay.erase(it);
++        } else {
++            pending = true;
++            ++it;
++        }
++    }
++
++    // 1. P-IQ heads. Their requests have priority over the S-IQ, which
++    //    holds younger instructions (oldest-first by position).
++    for (int q = 0; q < (int)balPIQs.size(); q++) {
++        BalPIQ &piq = balPIQs[q];
++        const bool was_sharing = piq.sharing;
++        const int act = was_sharing ? piq.active : 0;
++        BalPart &bp = piq.part[act];
++        bool did_issue = false;
++
++        if (was_sharing) {
++            const auto &other = piq.part[act ^ 1].q;
++            if (!other.empty() && other.front()->balReady &&
++                !other.front()->isSquashed()) {
++                ++balStats.piqInactiveReady;
++                pending = true;
++            }
++        }
++
++        if (bp.q.empty()) {
++            ++balStats.piqHead[PhEmpty];
++        } else {
++            DynInstPtr head = bp.q.front();
++            if (head->isSquashed()) {
++                // Dropped like a squashed entry of the stock ready list.
++                head->balQ = -1;
++                head->balReady = false;
++                head->balMemProd = nullptr;
++                balPopHead(q, act);
++                ++iqStats.squashedInstsIssued;
++                ++balStats.piqHead[PhSquashed];
++                progress = true;
++            } else if (head->balReady) {
++                if (total_issued < totalWidth &&
++                    balTryIssue(head, i2e_info)) {
++                    balPopHead(q, act);
++                    did_issue = true;
++                    ++total_issued;
++                    ++balStats.issued[IssPIQ];
++                    ++balStats.piqHead[PhIssue];
++                } else {
++                    ++balStats.piqHead[PhStallRsc];
++                    pending = true;
++                }
++            } else {
++                int reg = -1;
++                const int n = balUnreadySrcs(head, reg);
++                if (n > 0) {
++                    const DynInstPtr &prod = balProducer[reg];
++                    if (prod && prod->isLoad() && prod->isIssued())
++                        ++balStats.piqHead[PhStallLoad];
++                    else
++                        ++balStats.piqHead[PhStallReg];
++                } else if (head->balNonSpec) {
++                    ++balStats.piqHead[PhStallNonSpec];
++                } else {
++                    ++balStats.piqHead[PhStallMem];
++                }
++            }
++        }
++
++        // Sharing mode examines one head pointer per cycle: keep it after
++        // an issue (back-to-back issue), otherwise try the other one.
++        if (piq.sharing && !did_issue)
++            piq.active ^= 1;
++    }
++
++    // 2. S-IQ window: issue ready instructions, steer the others.
++    unsigned handled = 0;
++    bool stalled = false;
++    while (handled < balSIQWindow && !balSIQ.empty()) {
++        DynInstPtr inst = balSIQ.front();
++
++        if (inst->isSquashed()) {
++            inst->balQ = -1;
++            inst->balReady = false;
++            inst->balMemProd = nullptr;
++            balSIQ.pop_front();
++            ++iqStats.squashedInstsIssued;
++            progress = true;
++            ++handled;
++            continue;
++        }
++
++        const bool ready = inst->balReady;
++        if (ready && total_issued < totalWidth &&
++            balTryIssue(inst, i2e_info)) {
++            balSIQ.pop_front();
++            ++total_issued;
++            ++balStats.issued[IssSIQ];
++            ++handled;
++            continue;
++        }
++
++        if (balSteer(inst, ready)) {
++            balSIQ.pop_front();
++            progress = true;
++            ++handled;
++            continue;
++        }
++
++        stalled = true;
++        ++balStats.siqStall[ready ? SsReadyNotGranted : SsNotReady];
++        if (ready)
++            pending = true;
++        for (size_t i = 1; i < balSIQ.size(); i++) {
++            ++balStats.siqBlockedInsts;
++            if (balSIQ[i]->balReady)
++                ++balStats.siqBlockedReady;
++        }
++        break;
++    }
++
++    if (total_issued)
++        progress = true;
++
++    iqStats.numIssuedDist.sample(total_issued);
++    iqStats.instsIssued += total_issued;
++
++    // Something can happen next cycle without an external event if the
++    // FIFOs changed, a request is waiting, or the S-IQ still has work.
++    balDirty = progress || pending || (!balSIQ.empty() && !stalled);
++
++    if (progress || !retryMemInsts.empty() || !deferredMemInsts.empty()) {
++        cpu->activityThisCycle();
++    } else {
++        DPRINTF(IQ, "Not able to schedule any instructions.\n");
++    }
++}
++
++void
++InstructionQueue::balSquash(ThreadID tid)
++{
++    const InstSeqNum limit = squashedSeqNum[tid];
++
++    auto drop = [](const DynInstPtr &inst) {
++        inst->balQ = -1;
++        inst->balReady = false;
++        inst->balMemProd = nullptr;
++    };
++
++    // Every FIFO is ordered by age, so squashed instructions are a suffix.
++    while (!balSIQ.empty() && balSIQ.back()->seqNum > limit) {
++        drop(balSIQ.back());
++        balSIQ.pop_back();
++    }
++
++    for (int q = 0; q < (int)balPIQs.size(); q++) {
++        for (int p = 0; p < 2; p++) {
++            BalPart &bp = balPIQs[q].part[p];
++            while (!bp.q.empty() && bp.q.back()->seqNum > limit) {
++                drop(bp.q.back());
++                bp.q.pop_back();
++            }
++            if (bp.q.empty())
++                bp.anchorReg = -1;
++        }
++        // The Reserved flag of a surviving tail is not restored, as in
++        // the paper (Section IV-F).
++        balNormalize(q);
++    }
++
++    for (auto it = balReplay.begin(); it != balReplay.end();) {
++        if ((*it)->seqNum > limit || (*it)->isSquashed()) {
++            (*it)->balReady = false;
++            it = balReplay.erase(it);
++        } else {
++            ++it;
++        }
++    }
++
++    balDirty = true;
++}
++
++} // namespace o3
++} // namespace gem5
+diff --git a/src/cpu/o3/mem_dep_unit.cc b/src/cpu/o3/mem_dep_unit.cc
+index 64069e0..727d272 100644
+--- a/src/cpu/o3/mem_dep_unit.cc
++++ b/src/cpu/o3/mem_dep_unit.cc
+@@ -268,6 +268,11 @@ MemDepUnit::insert(const DynInstPtr &inst)
+         // Clear the bit saying this instruction can issue.
+         inst->clearCanIssue();
+ 
++        // Problem 2: the youngest predicted producer, for
++        // memory-dependence-aware steering (not used by the stock IQ).
++        if (iqPtr->balEnabled())
++            inst->balMemProd = store_entries.back()->inst;
++
+         // Add this instruction to the list of dependents.
+         for (auto store_entry : store_entries)
+             store_entry->dependInsts.push_back(inst_entry);
+@@ -507,6 +512,8 @@ MemDepUnit::MemDepEntry::MemDepEntry(const DynInstPtr &new_inst) :
+ 
+ MemDepUnit::MemDepEntry::~MemDepEntry()
+ {
++    if (inst)
++        inst->balMemProd = nullptr;
+     for (int i = 0; i < dependInsts.size(); ++i) {
+         dependInsts[i] = NULL;
+     }

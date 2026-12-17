@@ -1,0 +1,881 @@
+diff --git a/src/cpu/o3/BaseO3CPU.py b/src/cpu/o3/BaseO3CPU.py
+index 3c477c1..737bc90 100644
+--- a/src/cpu/o3/BaseO3CPU.py
++++ b/src/cpu/o3/BaseO3CPU.py
+@@ -53,6 +53,10 @@ from m5.proxy import *
+ from m5.SimObject import *
+ 
+ 
++class SpinDetector(ScopedEnum):
++    vals = ["none", "tpds06", "counter"]
++
++
+ class BaseO3CPU(BaseCPU):
+     type = "BaseO3CPU"
+     cxx_class = "gem5::o3::CPU"
+@@ -207,6 +211,27 @@ class BaseO3CPU(BaseCPU):
+     )
+     needsTSO = Param.Bool(False, "Enable TSO Memory model")
+ 
++    # Problem 2: spin detection and transparent spin-park (spin_park.hh)
++    spinDetector = Param.SpinDetector(
++        "none",
++        "Spin detector: none (off), tpds06 (iteration leaves architectural "
++        "state unchanged), counter (values advance by a constant delta)",
++    )
++    spinPark = Param.Bool(
++        True, "Park the thread on a detected spin (False: detect/count only)"
++    )
++    spinParkThreshold = Param.Unsigned(
++        16, "Consistent iterations before a loop counts as a spin"
++    )
++    spinParkMaxLoopOps = Param.Unsigned(
++        64, "Max committed micro-ops in one spin-loop iteration"
++    )
++    spinParkChunk = Param.Unsigned(
++        1024, "counter: max virtual iterations credited per park"
++    )
++    spinParkMaxTime = Param.Latency("100us", "Safety timeout for one park")
++    spinParkUserOnly = Param.Bool(True, "Only park user-mode loops")
++
+     recvRespThrottling = Param.Bool(
+         False, "Enable load receive response throttling in the LSQ"
+     )
+diff --git a/src/cpu/o3/SConscript b/src/cpu/o3/SConscript
+index 53a022b..d354e62 100755
+--- a/src/cpu/o3/SConscript
++++ b/src/cpu/o3/SConscript
+@@ -45,7 +45,8 @@ Import('*')
+ if env['CONF']['BUILD_ISA']:
+     SimObject('FUPool.py', sim_objects=['FUPool'])
+     SimObject('FuncUnitConfig.py', sim_objects=[])
+-    SimObject('BaseO3CPU.py', sim_objects=['BaseO3CPU'])
++    SimObject('BaseO3CPU.py', sim_objects=['BaseO3CPU'],
++        enums=['SpinDetector'])
+     SimObject('IQUnit.py', sim_objects=['IQUnit'])
+     SimObject('SMT.py',
+         enums=['SMTFetchPolicy', 'SMTQueuePolicy', 'CommitPolicy'])
+@@ -69,6 +70,7 @@ if env['CONF']['BUILD_ISA']:
+     Source('rename_map.cc')
+     Source('rob.cc')
+     Source('scoreboard.cc')
++    Source('spin_park.cc')
+     Source('store_set.cc')
+     Source('thread_context.cc')
+     Source('thread_state.cc')
+@@ -85,6 +87,7 @@ if env['CONF']['BUILD_ISA']:
+     DebugFlag('ROB')
+     DebugFlag('Rename')
+     DebugFlag('Scoreboard')
++    DebugFlag('SpinPark')
+     DebugFlag('StoreSet')
+     DebugFlag('Writeback')
+ 
+diff --git a/src/cpu/o3/commit.cc b/src/cpu/o3/commit.cc
+index 405ea09..1bbdbc0 100644
+--- a/src/cpu/o3/commit.cc
++++ b/src/cpu/o3/commit.cc
+@@ -1079,6 +1079,21 @@ Commit::commitInsts()
+                     }
+                 }
+ 
++                // Problem 2: park the thread at the boundary of a detected
++                // spin iteration. Younger instructions are squashed and
++                // fetch restarts at the loop head when the thread wakes.
++                if (cpu->spinPark.enabled() &&
++                    cpu->spinPark.onCommit(tid, head_inst,
++                                           pc[tid]->instAddr(),
++                                           onInstBoundary) &&
++                    !squashAfterInst[tid] && !drainPending &&
++                    interrupt == NoFault && !thread[tid]->trapPending &&
++                    !cpu->checkInterrupts(tid)) {
++                    squashAfter(tid, head_inst);
++                    cpu->spinPark.park(tid);
++                    break;
++                }
++
+                 // Check if an instruction just enabled interrupts and we've
+                 // previously had an interrupt pending that was not handled
+                 // because interrupts were subsequently disabled before the
+diff --git a/src/cpu/o3/cpu.cc b/src/cpu/o3/cpu.cc
+index ad539e7..eff1969 100644
+--- a/src/cpu/o3/cpu.cc
++++ b/src/cpu/o3/cpu.cc
+@@ -87,6 +87,7 @@ CPU::CPU(const BaseO3CPUParams &params)
+       rename(this, params),
+       iew(this, params),
+       commit(this, params),
++      spinPark(this, params),
+ 
+       regFile(params.numPhysIntRegs, params.numPhysFloatRegs,
+               params.numPhysVecRegs, params.numPhysVecPredRegs,
+@@ -525,6 +526,9 @@ CPU::activateContext(ThreadID tid)
+ {
+     assert(!switchedOut());
+ 
++    // End a spin park (and credit its virtual iterations) before resuming.
++    spinPark.onActivate(tid);
++
+     // Needs to set each stage to running as well.
+     activateThread(tid);
+ 
+diff --git a/src/cpu/o3/cpu.hh b/src/cpu/o3/cpu.hh
+index faa31d6..fe7b9e9 100644
+--- a/src/cpu/o3/cpu.hh
++++ b/src/cpu/o3/cpu.hh
+@@ -67,6 +67,7 @@
+ #include "cpu/o3/rename.hh"
+ #include "cpu/o3/rob.hh"
+ #include "cpu/o3/scoreboard.hh"
++#include "cpu/o3/spin_park.hh"
+ #include "cpu/o3/thread_state.hh"
+ #include "cpu/simple_thread.hh"
+ #include "cpu/timebuf.hh"
+@@ -432,6 +433,13 @@ class CPU : public BaseCPU
+     /** The commit stage. */
+     Commit commit;
+ 
++  public:
++    /** Spin detection and park (Problem 2). */
++    SpinPark spinPark;
++    friend class SpinPark;
++
++  protected:
++
+     /** The register file. */
+     PhysRegFile regFile;
+ 
+diff --git a/src/cpu/o3/lsq.cc b/src/cpu/o3/lsq.cc
+index da04dc5..64134bd 100644
+--- a/src/cpu/o3/lsq.cc
++++ b/src/cpu/o3/lsq.cc
+@@ -1494,6 +1494,7 @@ LSQ::DcachePort::recvTimingResp(PacketPtr pkt)
+ void
+ LSQ::DcachePort::recvTimingSnoopReq(PacketPtr pkt)
+ {
++    cpu->spinPark.onSnoop(pkt);
+     for (ThreadID tid = 0; tid < cpu->numThreads; tid++) {
+         if (cpu->getCpuAddrMonitor(tid)->doMonitor(pkt)) {
+             cpu->wakeup(tid);
+@@ -1502,6 +1503,13 @@ LSQ::DcachePort::recvTimingSnoopReq(PacketPtr pkt)
+     lsq->recvTimingSnoopReq(pkt);
+ }
+ 
++unsigned
++LSQ::spinParkPatchStores(ThreadID tid, Addr paddr, unsigned size,
++                         const uint8_t *data)
++{
++    return thread[tid].spinParkPatchStores(paddr, size, data);
++}
++
+ void
+ LSQ::DcachePort::recvReqRetry()
+ {
+diff --git a/src/cpu/o3/lsq.hh b/src/cpu/o3/lsq.hh
+index c208a9f..f0e21af 100644
+--- a/src/cpu/o3/lsq.hh
++++ b/src/cpu/o3/lsq.hh
+@@ -921,6 +921,10 @@ class LSQ
+ 
+     RequestPort &getDataPort() { return dcachePort; }
+ 
++    /** Problem 2 (spin park): see LSQUnit::spinParkPatchStores. */
++    unsigned spinParkPatchStores(ThreadID tid, Addr paddr, unsigned size,
++                                 const uint8_t *data);
++
+     void sendRetryResp();
+ 
+   protected:
+diff --git a/src/cpu/o3/lsq_unit.cc b/src/cpu/o3/lsq_unit.cc
+index 67ae692..062815e 100644
+--- a/src/cpu/o3/lsq_unit.cc
++++ b/src/cpu/o3/lsq_unit.cc
+@@ -1678,5 +1678,23 @@ LSQUnit::getStoreHeadSeqNum()
+         return 0;
+ }
+ 
++unsigned
++LSQUnit::spinParkPatchStores(Addr paddr, unsigned size, const uint8_t *data)
++{
++    unsigned patched = 0;
++    for (auto &entry : storeQueue) {
++        if (!entry.valid() || !entry.committed() || entry.completed())
++            continue;
++        const DynInstPtr &inst = entry.instruction();
++        if (inst->physEffAddr != paddr || inst->effSize != size)
++            continue;
++        std::memcpy(entry.data(), data, size);
++        if (inst->memData)
++            std::memcpy(inst->memData, data, size);
++        patched++;
++    }
++    return patched;
++}
++
+ } // namespace o3
+ } // namespace gem5
+diff --git a/src/cpu/o3/lsq_unit.hh b/src/cpu/o3/lsq_unit.hh
+index 40003ce..4f0ec48 100644
+--- a/src/cpu/o3/lsq_unit.hh
++++ b/src/cpu/o3/lsq_unit.hh
+@@ -358,6 +358,11 @@ class LSQUnit
+     /** Returns if there are any stores to writeback. */
+     bool hasStoresToWB() { return storesToWB; }
+ 
++    /** Problem 2 (spin park): overwrite the data of committed stores to
++     *  paddr that are not yet completed; returns how many were patched. */
++    unsigned spinParkPatchStores(Addr paddr, unsigned size,
++                                 const uint8_t *data);
++
+     /** Returns the number of stores to writeback. */
+     int numStoresToWB() { return storesToWB; }
+ 
+diff --git a/src/cpu/o3/spin_park.cc b/src/cpu/o3/spin_park.cc
+new file mode 100644
+index 0000000..f33ea3f
+--- /dev/null
++++ b/src/cpu/o3/spin_park.cc
+@@ -0,0 +1,459 @@
++/*
++ * Spin detection and transparent spin-park for the O3 CPU (Problem 2).
++ * See spin_park.hh for the description of the detectors and the park.
++ */
++
++#include "cpu/o3/spin_park.hh"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++#include "arch/generic/isa.hh"
++#include "base/trace.hh"
++#include "cpu/o3/cpu.hh"
++#include "cpu/o3/dyn_inst.hh"
++#include "cpu/thread_context.hh"
++#include "debug/SpinPark.hh"
++#include "mem/request.hh"
++#include "params/BaseO3CPU.hh"
++
++namespace gem5
++{
++namespace o3
++{
++
++namespace
++{
++
++uint64_t
++maskTo(uint64_t v, unsigned size)
++{
++    return size >= 8 ? v : v & ((uint64_t(1) << (8 * size)) - 1);
++}
++
++uint64_t
++mix(uint64_t h, uint64_t v)
++{
++    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
++    return h;
++}
++
++} // anonymous namespace
++
++SpinPark::SpinPark(CPU *_cpu, const BaseO3CPUParams &params)
++    : cpu(_cpu),
++      detector(params.spinDetector),
++      parkEnabled(params.spinPark),
++      threshold(std::max(2u, params.spinParkThreshold)),
++      maxLoopOps(params.spinParkMaxLoopOps),
++      chunk(std::max(1u, params.spinParkChunk)),
++      maxPark(params.spinParkMaxTime),
++      userOnly(params.spinParkUserOnly),
++      stats(_cpu)
++{
++    // Architectural state compared at iteration boundaries: all integer
++    // registers, then all condition-code registers.
++    const auto &classes = params.isa[0]->regClasses();
++    for (auto type : {IntRegClass, CCRegClass}) {
++        const RegClass *rc = classes.at(type);
++        for (RegIndex i = 0; i < rc->numRegs(); i++)
++            regIds.push_back((*rc)[i]);
++        if (type == CCRegClass)
++            numCCRegs = rc->numRegs();
++    }
++    for (ThreadID tid = 0; tid < params.numThreads; tid++) {
++        timeoutEvents.push_back(std::make_unique<EventFunctionWrapper>(
++            [this, tid] { timeout(tid); }, "spinParkTimeout"));
++    }
++}
++
++void
++SpinPark::resetLoop(Thread &t, Addr branch_pc, Addr head_pc)
++{
++    t.inLoop = branch_pc != 0;
++    t.branchPC = branch_pc;
++    t.headPC = head_pc;
++    t.cur = Iteration();
++    t.cur.valid = true;
++    t.prev = Iteration();
++    t.haveDelta = false;
++    t.streak = 0;
++    t.detected = false;
++}
++
++void
++SpinPark::recordOp(Thread &t, const DynInstPtr &inst)
++{
++    Iteration &it = t.cur;
++    if (!it.valid)
++        return;
++    if (++it.ops > maxLoopOps || inst->isSerializing() ||
++        inst->isNonSpeculative() || inst->strictlyOrdered() ||
++        inst->isSyscall() || inst->isAtomic()) {
++        it.valid = false;
++        return;
++    }
++    // Only integer/CC destinations are covered by the register snapshot.
++    for (int i = 0; i < inst->numDestRegs(); i++) {
++        RegClassType cls = inst->destRegIdx(i).classValue();
++        if (cls != IntRegClass && cls != CCRegClass &&
++            cls != InvalidRegClass) {
++            it.valid = false;
++            return;
++        }
++    }
++    for (int i = 0; i < inst->numSrcRegs(); i++) {
++        const RegId &r = inst->srcRegIdx(i);
++        if (r.classValue() == CCRegClass && r.index() < 64 &&
++            !(it.ccWritten & (uint64_t(1) << r.index())))
++            it.ccLiveIn |= uint64_t(1) << r.index();
++    }
++    for (int i = 0; i < inst->numDestRegs(); i++) {
++        const RegId &r = inst->destRegIdx(i);
++        if (r.classValue() == CCRegClass && r.index() < 64)
++            it.ccWritten |= uint64_t(1) << r.index();
++    }
++    const PCStateBase &pc = inst->pcState();
++    it.pathHash = mix(it.pathHash, pc.instAddr() * 64 + pc.microPC());
++
++    if (!inst->isLoad() && !inst->isStore())
++        return;
++    const unsigned size = inst->effSize;
++    const Addr line = cpu->cacheLineSize();
++    const uint8_t *data = nullptr;
++    if (inst->isLoad())
++        data = inst->memData;
++    else if (inst->sqIt.dereferenceable())
++        data = reinterpret_cast<const uint8_t *>(inst->sqIt->data());
++    if (size == 0 || size > 8 || !data || !inst->effAddrValid() ||
++        (inst->physEffAddr % line) + size > line) {
++        it.valid = false;
++        return;
++    }
++    uint64_t value = 0;
++    std::memcpy(&value, data, size);  // x86: little endian
++    it.mem.push_back({inst->physEffAddr, value, uint8_t(size),
++                      inst->isStore()});
++}
++
++void
++SpinPark::readRegs(ThreadID tid, std::vector<RegVal> &regs) const
++{
++    regs.resize(regIds.size());
++    for (size_t k = 0; k < regIds.size(); k++)
++        regs[k] = cpu->getArchReg(regIds[k], tid);
++}
++
++bool
++SpinPark::modeAccepts(const Thread &t, const Iteration &it, int &watch) const
++{
++    watch = -1;
++    const size_t first_cc = regIds.size() - numCCRegs;
++    for (size_t k = 0; k < t.regDelta.size(); k++) {
++        if (t.regDelta[k] == 0)
++            continue;
++        if (detector == SpinDetector::tpds06 || k >= first_cc)
++            return false;
++    }
++    auto advanced_store = [&](Addr paddr) {
++        for (size_t j = 0; j < it.mem.size(); j++) {
++            if (it.mem[j].store && it.mem[j].paddr == paddr &&
++                t.memDelta[j] != 0)
++                return true;
++        }
++        return false;
++    };
++    for (size_t i = 0; i < it.mem.size(); i++) {
++        const MemRec &m = it.mem[i];
++        if (t.memDelta[i] == 0) {
++            if (!m.store && watch < 0 && !advanced_store(m.paddr))
++                watch = int(i);
++            continue;
++        }
++        if (detector == SpinDetector::tpds06)
++            return false;
++        // counter: an advancing load must read back the loop's own counter;
++        // a changing value written by someone else means progress, not spin.
++        if (!m.store) {
++            bool own = false;
++            for (size_t j = 0; j < it.mem.size(); j++)
++                own |= it.mem[j].store && it.mem[j].paddr == m.paddr;
++            if (!own)
++                return false;
++        }
++    }
++    return watch >= 0;
++}
++
++bool
++SpinPark::closeIteration(ThreadID tid, Thread &t)
++{
++    Iteration &c = t.cur;
++    c.end = cpu->curCycle();
++    if (c.valid)
++        readRegs(tid, c.regs);
++
++    const Iteration &p = t.prev;
++    bool same = c.valid && p.valid && c.pathHash == p.pathHash &&
++                c.ccLiveIn == p.ccLiveIn &&
++                c.ops == p.ops && c.mem.size() == p.mem.size();
++    for (size_t i = 0; same && i < c.mem.size(); i++) {
++        same = c.mem[i].paddr == p.mem[i].paddr &&
++               c.mem[i].size == p.mem[i].size &&
++               c.mem[i].store == p.mem[i].store;
++    }
++
++    int watch = -1;
++    if (same) {
++        std::vector<RegVal> rd(c.regs.size());
++        std::vector<uint64_t> md(c.mem.size());
++        const size_t first_cc = regIds.size() - numCCRegs;
++        for (size_t k = 0; k < rd.size(); k++) {
++            rd[k] = c.regs[k] - p.regs[k];
++            // A CC register written before it is read is dead at the loop
++            // head: its value is not part of the loop-carried state.
++            if (k >= first_cc && !(c.ccLiveIn & (uint64_t(1) << (k - first_cc))))
++                rd[k] = 0;
++        }
++        for (size_t i = 0; i < md.size(); i++)
++            md[i] = maskTo(c.mem[i].value - p.mem[i].value, c.mem[i].size);
++        const bool consistent =
++            t.haveDelta && rd == t.regDelta && md == t.memDelta;
++        t.regDelta = std::move(rd);
++        t.memDelta = std::move(md);
++        t.haveDelta = true;
++        if (consistent && modeAccepts(t, c, watch)) {
++            if (t.streak == 0)
++                t.streakStart = p.end;
++            t.streak++;
++        } else {
++            t.streak = 0;
++        }
++    } else {
++        t.streak = 0;
++        t.haveDelta = false;
++    }
++
++    bool park = false;
++    if (t.streak >= threshold) {
++        if (!t.detected) {
++            t.detected = true;
++            stats.detections++;
++            DPRINTF(SpinPark, "[tid:%d] spin detected: loop %#x..%#x, "
++                    "%u ops, %u mem ops\n", tid, t.headPC, t.branchPC,
++                    c.ops, c.mem.size());
++        }
++        stats.spinIterations++;
++        stats.spinOps += c.ops;
++
++        const bool user = cpu->tcBase(tid)->getIsaPtr()->inUserMode();
++        if (parkEnabled && (user || !userOnly)) {
++            const MemRec &w = c.mem[watch];
++            uint8_t buf[8] = {};
++            uint64_t now = 0;
++            if (functionalAccess(w.paddr, w.size, buf, false))
++                std::memcpy(&now, buf, w.size);
++            if (now != w.value) {
++                // The awaited value already changed: keep spinning.
++                stats.parkAborts++;
++            } else {
++                t.snap = c;
++                t.snapRegDelta = t.regDelta;
++                t.snapMemDelta = t.memDelta;
++                t.advancing =
++                    std::any_of(t.regDelta.begin(), t.regDelta.end(),
++                                [](RegVal d) { return d != 0; }) ||
++                    std::any_of(t.memDelta.begin(), t.memDelta.end(),
++                                [](uint64_t d) { return d != 0; });
++                t.watchLine = w.paddr & ~Addr(cpu->cacheLineSize() - 1);
++                t.cyclesPerIter = double(c.end - t.streakStart) / t.streak;
++                park = true;
++            }
++        }
++    } else {
++        t.detected = false;
++    }
++
++    t.prev = std::move(c);
++    t.cur = Iteration();
++    t.cur.valid = true;
++    return park;
++}
++
++bool
++SpinPark::onCommit(ThreadID tid, const DynInstPtr &inst, Addr next_pc,
++                   bool inst_boundary)
++{
++    Thread &t = threads[tid];
++    if (t.inLoop)
++        recordOp(t, inst);
++    if (!inst_boundary || !inst->isControl())
++        return false;
++    const Addr pc = inst->pcState().instAddr();
++    if (next_pc > pc)
++        return false;  // not a backward taken branch
++    if (!t.inLoop || pc != t.branchPC || next_pc != t.headPC) {
++        resetLoop(t, pc, next_pc);
++        return false;
++    }
++    return closeIteration(tid, t);
++}
++
++void
++SpinPark::park(ThreadID tid)
++{
++    Thread &t = threads[tid];
++    Tick duration = maxPark;
++    if (detector == SpinDetector::counter && t.advancing) {
++        Cycles c(std::max<uint64_t>(1,
++                 uint64_t(std::ceil(chunk * t.cyclesPerIter))));
++        duration = std::min(maxPark, cpu->cyclesToTicks(c));
++    }
++    t.parked = true;
++    t.wake = Wake::None;
++    t.parkCycle = cpu->curCycle();
++    cpu->schedule(*timeoutEvents[tid], curTick() + duration);
++    gem5::ThreadContext *tc = cpu->tcBase(tid);
++    tc->suspend();
++    if (tc->status() != gem5::ThreadContext::Suspended) {
++        // Suspend refused (CPU draining): the squash just restarts the loop.
++        t.parked = false;
++        cpu->deschedule(*timeoutEvents[tid]);
++        stats.parkAborts++;
++        return;
++    }
++    stats.parks++;
++    DPRINTF(SpinPark, "[tid:%d] park: line %#x, %.2f cycles/iter, "
++            "timeout %llu ticks\n", tid, t.watchLine, t.cyclesPerIter,
++            duration);
++}
++
++void
++SpinPark::timeout(ThreadID tid)
++{
++    Thread &t = threads[tid];
++    if (!t.parked)
++        return;
++    t.wake = Wake::Timeout;
++    cpu->wakeup(tid);
++}
++
++void
++SpinPark::onSnoop(PacketPtr pkt)
++{
++    if (!pkt->isInvalidate())
++        return;
++    const Addr line = pkt->getAddr() & ~Addr(cpu->cacheLineSize() - 1);
++    for (ThreadID tid = 0; tid < timeoutEvents.size(); tid++) {
++        Thread &t = threads[tid];
++        if (t.parked && t.wake == Wake::None && t.watchLine == line) {
++            t.wake = Wake::Snoop;
++            cpu->wakeup(tid);
++        }
++    }
++}
++
++void
++SpinPark::onActivate(ThreadID tid)
++{
++    Thread &t = threads[tid];
++    if (!t.parked)
++        return;
++    t.parked = false;
++    if (timeoutEvents[tid]->scheduled())
++        cpu->deschedule(*timeoutEvents[tid]);
++
++    const Cycles parked = cpu->curCycle() - t.parkCycle;
++    stats.parkedCycles += parked;
++    stats.parkLength.sample(parked);
++    switch (t.wake) {
++      case Wake::Snoop: stats.wakeSnoop++; break;
++      case Wake::Timeout: stats.wakeTimeout++; break;
++      default: stats.wakeOther++; break;
++    }
++
++    uint64_t n = 0;
++    if (detector == SpinDetector::counter && t.advancing &&
++        t.cyclesPerIter > 0)
++        n = uint64_t(double(parked) / t.cyclesPerIter);
++    if (n > 0) {
++        // Budget preservation: credit n virtual iterations.
++        for (size_t k = 0; k < regIds.size(); k++) {
++            if (t.snapRegDelta[k] != 0)
++                cpu->setArchReg(regIds[k],
++                    t.snap.regs[k] + n * t.snapRegDelta[k], tid);
++        }
++        const auto &mem = t.snap.mem;
++        for (size_t i = 0; i < mem.size(); i++) {
++            if (!mem[i].store || t.snapMemDelta[i] == 0)
++                continue;
++            bool last = true;  // only the last store to an address counts
++            for (size_t j = i + 1; j < mem.size(); j++)
++                last &= !(mem[j].store && mem[j].paddr == mem[i].paddr);
++            if (!last)
++                continue;
++            uint64_t v = maskTo(mem[i].value + n * t.snapMemDelta[i],
++                                mem[i].size);
++            uint8_t buf[8];
++            std::memcpy(buf, &v, mem[i].size);
++            functionalAccess(mem[i].paddr, mem[i].size, buf, true);
++            // Committed stores that have not been written back yet would
++            // overwrite the credited value: patch their data too.
++            stats.patchedStores += cpu->iew.ldstQueue.spinParkPatchStores(
++                tid, mem[i].paddr, mem[i].size, buf);
++        }
++        stats.creditedIterations += n;
++    }
++    DPRINTF(SpinPark, "[tid:%d] wake (%s) after %llu cycles, credited %llu "
++            "iterations\n", tid,
++            t.wake == Wake::Snoop ? "snoop" :
++            t.wake == Wake::Timeout ? "timeout" : "other",
++            uint64_t(parked), n);
++    resetLoop(t, 0, 0);
++}
++
++bool
++SpinPark::functionalAccess(Addr paddr, unsigned size, uint8_t *data,
++                           bool write) const
++{
++    RequestPtr req = std::make_shared<Request>(paddr, size, 0,
++                                               cpu->dataRequestorId());
++    Packet pkt(req, write ? MemCmd::WriteReq : MemCmd::ReadReq);
++    pkt.dataStatic(data);
++    cpu->iew.ldstQueue.getDataPort().sendFunctional(&pkt);
++    return true;
++}
++
++SpinPark::SpinParkStats::SpinParkStats(CPU *cpu)
++    : statistics::Group(cpu, "spinPark"),
++      ADD_STAT(detections, statistics::units::Count::get(),
++               "Loops that became detected spins"),
++      ADD_STAT(spinIterations, statistics::units::Count::get(),
++               "Committed iterations of detected spin loops"),
++      ADD_STAT(spinOps, statistics::units::Count::get(),
++               "Committed micro-ops in detected spin iterations"),
++      ADD_STAT(parks, statistics::units::Count::get(),
++               "Times a thread was parked"),
++      ADD_STAT(parkAborts, statistics::units::Count::get(),
++               "Parks skipped because the awaited value already changed"),
++      ADD_STAT(parkedCycles, statistics::units::Cycle::get(),
++               "Cycles spent parked"),
++      ADD_STAT(wakeSnoop, statistics::units::Count::get(),
++               "Wake-ups by an invalidation of the watched line"),
++      ADD_STAT(wakeTimeout, statistics::units::Count::get(),
++               "Wake-ups by the park timeout (chunk end or safety)"),
++      ADD_STAT(wakeOther, statistics::units::Count::get(),
++               "Wake-ups by other causes (interrupts)"),
++      ADD_STAT(creditedIterations, statistics::units::Count::get(),
++               "Virtual spin iterations credited on wake (counter)"),
++      ADD_STAT(patchedStores, statistics::units::Count::get(),
++               "Store-queue entries patched with a credited counter value"),
++      ADD_STAT(parkLength, statistics::units::Cycle::get(),
++               "Distribution of park lengths")
++{
++    parkLength.init(0, 199999, 10000);
++}
++
++} // namespace o3
++} // namespace gem5
+diff --git a/src/cpu/o3/spin_park.hh b/src/cpu/o3/spin_park.hh
+new file mode 100644
+index 0000000..46dbf2d
+--- /dev/null
++++ b/src/cpu/o3/spin_park.hh
+@@ -0,0 +1,178 @@
++/*
++ * Spin detection and transparent spin-park for the O3 CPU (Problem 2).
++ *
++ * Detector (at commit), per thread:
++ *   A loop iteration is the committed micro-op sequence between two commits
++ *   of the same backward-taken branch. For every iteration we record the
++ *   micro-op path, each memory access (physical address, size, value) and,
++ *   at the iteration boundary, the architectural integer and condition-code
++ *   registers.
++ *
++ *   tpds06  (original technique, Li/Lebeck/Sorin, TPDS'06): the iteration must
++ *           not change architectural state: same path, identical register
++ *           snapshot, every load returns and every store writes the same value
++ *           as in the previous iteration.
++ *   counter (proposal): same path and addresses, but values may advance by a
++ *           constant per-iteration delta (a bounded spin such as
++ *           `while (!flag && i < LIMIT) i++` with a volatile i). Live-in
++ *           condition codes must stay constant, and at least one load must return a
++ *           constant value from an address the loop does not advance (the
++ *           flag being waited on). tpds06 spins are a subset (all deltas 0).
++ *
++ * Park: after `threshold` consistent iterations the thread is suspended at
++ *   the iteration boundary (condition codes that every iteration writes
++ *   before reading are dead there and are not compared). It wakes on an invalidating snoop to the watched
++ *   (constant-load) line, an interrupt, or a timeout.
++ *
++ * Budget preservation (counter only): on wake, n = parked cycles / measured
++ *   cycles per iteration virtual iterations are credited: every advancing
++ *   register and memory location is set to value + n * delta, so software
++ *   reaches its spin limit (and its sleep fallback) at the same time as if
++ *   it had kept spinning. In counter mode a park lasts at most `chunk`
++ *   iterations, so the limit is overshot by at most one chunk.
++ */
++
++#ifndef __CPU_O3_SPIN_PARK_HH__
++#define __CPU_O3_SPIN_PARK_HH__
++
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "base/statistics.hh"
++#include "base/types.hh"
++#include "cpu/o3/dyn_inst_ptr.hh"
++#include "cpu/o3/limits.hh"
++#include "cpu/reg_class.hh"
++#include "enums/SpinDetector.hh"
++#include "mem/packet.hh"
++#include "sim/eventq.hh"
++
++namespace gem5
++{
++
++struct BaseO3CPUParams;
++
++namespace o3
++{
++
++class CPU;
++
++class SpinPark
++{
++  public:
++    SpinPark(CPU *cpu, const BaseO3CPUParams &params);
++
++    /** Commit hook; returns true if the thread should park now. Called
++     *  after `inst` committed and the thread PC advanced to `next_pc`. */
++    bool onCommit(ThreadID tid, const DynInstPtr &inst, Addr next_pc,
++                  bool inst_boundary);
++
++    /** Suspend `tid`; commit has already squashed younger instructions. */
++    void park(ThreadID tid);
++
++    /** Snoop seen by the D-cache port; wakes threads watching its line. */
++    void onSnoop(PacketPtr pkt);
++
++    /** Called when a context is (re)activated; ends a park if one is active
++     *  and applies the budget-preservation fix-up. */
++    void onActivate(ThreadID tid);
++
++    bool enabled() const { return detector != SpinDetector::none; }
++
++  private:
++    struct MemRec
++    {
++        Addr paddr;
++        uint64_t value;
++        uint8_t size;
++        bool store;
++    };
++
++    struct Iteration
++    {
++        bool valid = false;
++        unsigned ops = 0;
++        uint64_t pathHash = 0;
++        uint64_t ccWritten = 0;  // CC registers written so far
++        uint64_t ccLiveIn = 0;   // CC registers read before written
++        std::vector<MemRec> mem;
++        std::vector<RegVal> regs;
++        Cycles end = Cycles(0);
++    };
++
++    enum class Wake { None, Snoop, Timeout };
++
++    struct Thread
++    {
++        // loop tracking
++        bool inLoop = false;
++        Addr branchPC = 0;
++        Addr headPC = 0;
++        Iteration cur, prev;
++        bool haveDelta = false;
++        std::vector<RegVal> regDelta;
++        std::vector<uint64_t> memDelta;
++        unsigned streak = 0;
++        Cycles streakStart = Cycles(0);
++        bool detected = false;
++
++        // park state
++        bool parked = false;
++        Cycles parkCycle = Cycles(0);
++        double cyclesPerIter = 0;
++        Addr watchLine = 0;
++        Wake wake = Wake::None;
++        Iteration snap;
++        std::vector<RegVal> snapRegDelta;
++        std::vector<uint64_t> snapMemDelta;
++        bool advancing = false;
++    };
++
++    void resetLoop(Thread &t, Addr branch_pc, Addr head_pc);
++    void recordOp(Thread &t, const DynInstPtr &inst);
++    bool closeIteration(ThreadID tid, Thread &t);
++    bool modeAccepts(const Thread &t, const Iteration &it, int &watch) const;
++    void readRegs(ThreadID tid, std::vector<RegVal> &regs) const;
++    bool functionalAccess(Addr paddr, unsigned size, uint8_t *data,
++                          bool write) const;
++    void timeout(ThreadID tid);
++
++    CPU *cpu;
++    const SpinDetector detector;
++    const bool parkEnabled;
++    const unsigned threshold;
++    const unsigned maxLoopOps;
++    const unsigned chunk;
++    const Tick maxPark;
++    const bool userOnly;
++
++    std::vector<RegId> regIds;
++    size_t numCCRegs = 0;  // trailing entries of regIds are CC registers
++    std::array<Thread, MaxThreads> threads;
++    std::vector<std::unique_ptr<EventFunctionWrapper>> timeoutEvents;
++
++    struct SpinParkStats : public statistics::Group
++    {
++        SpinParkStats(CPU *cpu);
++
++        statistics::Scalar detections;
++        statistics::Scalar spinIterations;
++        statistics::Scalar spinOps;
++        statistics::Scalar parks;
++        statistics::Scalar parkAborts;
++        statistics::Scalar parkedCycles;
++        statistics::Scalar wakeSnoop;
++        statistics::Scalar wakeTimeout;
++        statistics::Scalar wakeOther;
++        statistics::Scalar creditedIterations;
++        statistics::Scalar patchedStores;
++        statistics::Distribution parkLength;
++    } stats;
++};
++
++} // namespace o3
++} // namespace gem5
++
++#endif // __CPU_O3_SPIN_PARK_HH__

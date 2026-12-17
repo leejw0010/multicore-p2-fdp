@@ -1,0 +1,11 @@
+team-reference/
+problem1/third_party/
+problem1/out/*
+!problem1/out/report.html
+__pycache__/
+*.pyc
+problem2/test/out/
+problem2/test/spintest
+problem2/test/*/out*/
+problem2/test/iqtest/mix
+problem2/test/pftest/stream

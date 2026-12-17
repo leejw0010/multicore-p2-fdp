@@ -1,0 +1,292 @@
+diff --git a/src/cpu/o3/BaseO3CPU.py b/src/cpu/o3/BaseO3CPU.py
+index 3c477c1..334d416 100644
+--- a/src/cpu/o3/BaseO3CPU.py
++++ b/src/cpu/o3/BaseO3CPU.py
+@@ -185,6 +185,11 @@ class BaseO3CPU(BaseCPU):
+     # most ISAs don't use condition-code regs, so default is 0
+     numPhysCCRegs = Param.Unsigned(0, "Number of physical cc registers")
+     instQueues = VectorParam.IQUnit(IQUnit(), "Vector of IQs")
++    iqProbe = Param.Bool(
++        False,
++        "Problem 2 IQ-03: collect extra issue-queue statistics "
++        "(observation only, does not change timing)",
++    )
+     numROBEntries = Param.Unsigned(192, "Number of reorder buffer entries")
+ 
+     smtNumFetchingThreads = Param.Unsigned(1, "SMT Number of Fetching Threads")
+diff --git a/src/cpu/o3/dyn_inst.hh b/src/cpu/o3/dyn_inst.hh
+index f0c14fb..6d065b0 100644
+--- a/src/cpu/o3/dyn_inst.hh
++++ b/src/cpu/o3/dyn_inst.hh
+@@ -1029,6 +1029,11 @@ class DynInst : public ExecContext, public RefCounted
+ 
+     /* Values used by LoadToUse stat */
+     Tick firstIssue = -1;
++
++    /* Problem 2 IQ probe (iqProbe): cycle the instruction last entered a
++     * ready list, and whether it was ever refused a functional unit. */
++    Cycles iqReadyCycle = Cycles(0);
++    bool iqFuBlocked = false;
+     Tick lastWakeDependents = -1;
+ 
+     /** Reads a misc. register, including any side-effects the read
+diff --git a/src/cpu/o3/inst_queue.cc b/src/cpu/o3/inst_queue.cc
+index dd26eca..fabec4f 100644
+--- a/src/cpu/o3/inst_queue.cc
++++ b/src/cpu/o3/inst_queue.cc
+@@ -41,6 +41,7 @@
+ 
+ #include "cpu/o3/inst_queue.hh"
+ 
++#include <algorithm>
+ #include <limits>
+ #include <vector>
+ 
+@@ -226,10 +227,17 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
+       iewStage(iew_ptr),
+       iqs(params.instQueues),
+       numThreads(params.numThreads),
++      probe(params.iqProbe),
+       totalWidth(params.issueWidth),
+       commitToIEWDelay(params.commitToIEWDelay),
+       iqStats(cpu, totalWidth),
+-      iqIOStats(cpu)
++      iqIOStats(cpu),
++      probeStats(cpu, params.issueWidth, [&params] {
++          unsigned n = 0;
++          for (auto iq : params.instQueues)
++              n += iq->numEntries();
++          return n;
++      }())
+ {
+     const auto &reg_classes = params.isa[0]->regClasses();
+     // Set the number of total physical registers
+@@ -422,6 +430,65 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width)
+     fuBusyRate = fuBusy / instsIssued;
+ }
+ 
++InstructionQueue::IQProbeStats::IQProbeStats(CPU *cpu, unsigned total_width,
++                                             unsigned iq_entries)
++    : statistics::Group(cpu, "iqProbe"),
++      ADD_STAT(cycles, statistics::units::Count::get(),
++               "IEW ticks in which the IQ tried to issue (probe cycles)"),
++      ADD_STAT(dispatched, statistics::units::Count::get(),
++               "Instructions inserted into the IQ by kind"),
++      ADD_STAT(dispatchRegReady, statistics::units::Count::get(),
++               "Inserted instructions whose source registers were all "
++               "ready at dispatch"),
++      ADD_STAT(issueWaitNonMem, statistics::units::Cycle::get(),
++               "Cycles from entering a ready list to issue (non-memory, "
++               "per issue event)"),
++      ADD_STAT(issueWaitMem, statistics::units::Cycle::get(),
++               "Cycles from entering a ready list to issue (memory, "
++               "per issue event)"),
++      ADD_STAT(fuBlockCycles, statistics::units::Count::get(),
++               "Probe cycles in which at least one ready instruction of "
++               "this op class was refused a functional unit"),
++      ADD_STAT(fuBlockedInsts, statistics::units::Count::get(),
++               "Unique instructions refused a functional unit at least "
++               "once"),
++      ADD_STAT(fuBlockedOldest, statistics::units::Count::get(),
++               "FU refusals of the oldest ready instruction still "
++               "waiting in that cycle"),
++      ADD_STAT(issuedBehindFuBlock, statistics::units::Count::get(),
++               "Instructions issued in a cycle in which an older ready "
++               "instruction was refused a functional unit"),
++      ADD_STAT(shortCycles, statistics::units::Count::get(),
++               "Probe cycles that issued fewer than issueWidth "
++               "instructions, by cause"),
++      ADD_STAT(shortSlots, statistics::units::Count::get(),
++               "Unused issue slots, by cause of the cycle"),
++      ADD_STAT(occupancy, statistics::units::Count::get(),
++               "IQ entries in use, sampled every probe cycle")
++{
++    dispatched.init(3).flags(statistics::total);
++    dispatched.subname(0, "nonMem");
++    dispatched.subname(1, "mem");
++    dispatched.subname(2, "nonSpec");
++    dispatchRegReady.init(2).flags(statistics::total);
++    dispatchRegReady.subname(0, "nonMem");
++    dispatchRegReady.subname(1, "mem");
++    issueWaitNonMem.init(0, 63, 1).flags(statistics::pdf);
++    issueWaitMem.init(0, 63, 1).flags(statistics::pdf);
++    fuBlockCycles.init(enums::Num_OpClass).flags(statistics::total |
++                                                 statistics::nozero);
++    for (int i = 0; i < enums::Num_OpClass; ++i)
++        fuBlockCycles.subname(i, enums::OpClassStrings[i]);
++    const char *causes[] = {"noReady", "fuBusy", "fewReady"};
++    shortCycles.init(3).flags(statistics::total);
++    shortSlots.init(3).flags(statistics::total);
++    for (int i = 0; i < 3; ++i) {
++        shortCycles.subname(i, causes[i]);
++        shortSlots.subname(i, causes[i]);
++    }
++    occupancy.init(0, std::max(iq_entries, 1u), 4).flags(statistics::pdf);
++}
++
+ InstructionQueue::IQIOStats::IQIOStats(statistics::Group *parent)
+     : statistics::Group(parent),
+     ADD_STAT(intInstQueueReads, statistics::units::Count::get(),
+@@ -695,6 +762,13 @@ InstructionQueue::insert(const DynInstPtr &new_inst)
+     // register(s).
+     addToProducers(new_inst);
+ 
++    if (probe) {
++        int kind = new_inst->isMemRef() ? 1 : 0;
++        ++probeStats.dispatched[kind];
++        if (new_inst->readyToIssue())
++            ++probeStats.dispatchRegReady[kind];
++    }
++
+     if (new_inst->isMemRef()) {
+         memDepUnit[new_inst->threadNumber].insert(new_inst);
+     } else {
+@@ -741,6 +815,9 @@ InstructionQueue::insertNonSpec(const DynInstPtr &new_inst)
+         memDepUnit[new_inst->threadNumber].insertNonSpec(new_inst);
+     }
+ 
++    if (probe)
++        ++probeStats.dispatched[2];
++
+     ++iqStats.nonSpecInstsAdded;
+ }
+ 
+@@ -875,6 +952,11 @@ InstructionQueue::scheduleReadyInsts()
+     ListOrderIt order_it = listOrder.begin();
+     ListOrderIt order_end_it = listOrder.end();
+ 
++    // Problem 2 IQ probe state for this cycle
++    const bool probe_no_ready = listOrder.empty();
++    InstSeqNum probe_oldest_blocked = std::numeric_limits<InstSeqNum>::max();
++    std::bitset<enums::Num_OpClass> probe_blocked_classes;
++
+     while (total_issued < totalWidth && order_it != order_end_it) {
+         OpClass op_class = (*order_it).queueType;
+ 
+@@ -989,6 +1071,16 @@ InstructionQueue::scheduleReadyInsts()
+             issuing_inst->setIssued();
+             ++total_issued;
+ 
++            if (probe) {
++                Cycles wait = cpu->curCycle() - issuing_inst->iqReadyCycle;
++                if (issuing_inst->isMemRef())
++                    probeStats.issueWaitMem.sample(wait);
++                else
++                    probeStats.issueWaitNonMem.sample(wait);
++                if (issuing_inst->seqNum > probe_oldest_blocked)
++                    ++probeStats.issuedBehindFuBlock;
++            }
++
+ #if TRACING_ON
+             issuing_inst->issueTick = curTick() - issuing_inst->fetchTick;
+ #endif
+@@ -1010,6 +1102,17 @@ InstructionQueue::scheduleReadyInsts()
+             assert(idx == FUPool::NoFreeFU);
+             iqStats.statFuBusy[op_class]++;
+             iqStats.fuBusy[tid]++;
++            if (probe) {
++                if (!issuing_inst->iqFuBlocked) {
++                    issuing_inst->iqFuBlocked = true;
++                    ++probeStats.fuBlockedInsts;
++                }
++                if (order_it == listOrder.begin())
++                    ++probeStats.fuBlockedOldest;
++                probe_oldest_blocked =
++                    std::min(probe_oldest_blocked, issuing_inst->seqNum);
++                probe_blocked_classes.set(op_class);
++            }
+             ++order_it;
+         }
+     }
+@@ -1017,6 +1120,23 @@ InstructionQueue::scheduleReadyInsts()
+     iqStats.numIssuedDist.sample(total_issued);
+     iqStats.instsIssued+= total_issued;
+ 
++    if (probe) {
++        ++probeStats.cycles;
++        for (int i = 0; i < enums::Num_OpClass; ++i)
++            if (probe_blocked_classes.test(i))
++                ++probeStats.fuBlockCycles[i];
++        if (total_issued < (int)totalWidth) {
++            int cause = probe_no_ready ? 0
++                      : probe_blocked_classes.any() ? 1 : 2;
++            ++probeStats.shortCycles[cause];
++            probeStats.shortSlots[cause] += totalWidth - total_issued;
++        }
++        unsigned used = 0;
++        for (auto iq : iqs)
++            used += iq->numEntries() - iq->numFreeEntries();
++        probeStats.occupancy.sample(used);
++    }
++
+     // If we issued any instructions, tell the CPU we had activity.
+     // @todo If the way deferred memory instructions are handeled due to
+     // translation changes then the deferredMemInsts condition should be
+@@ -1177,6 +1297,8 @@ InstructionQueue::addReadyMemInst(const DynInstPtr &ready_inst)
+ 
+     assert(op_class < Num_OpClasses);
+ 
++    if (probe)
++        ready_inst->iqReadyCycle = cpu->curCycle();
+     readyInsts[op_class].push(ready_inst);
+ 
+     // Will need to reorder the list if either a queue is not on the list,
+@@ -1559,6 +1681,8 @@ InstructionQueue::addIfReady(const DynInstPtr &inst)
+                 "the ready list, PC %s opclass:%i [sn:%llu].\n",
+                 inst->pcState(), op_class, inst->seqNum);
+ 
++        if (probe)
++            inst->iqReadyCycle = cpu->curCycle();
+         readyInsts[op_class].push(inst);
+ 
+         // Will need to reorder the list if either a queue is not on the list,
+diff --git a/src/cpu/o3/inst_queue.hh b/src/cpu/o3/inst_queue.hh
+index 844521c..171c7eb 100644
+--- a/src/cpu/o3/inst_queue.hh
++++ b/src/cpu/o3/inst_queue.hh
+@@ -42,6 +42,7 @@
+ #ifndef __CPU_O3_INST_QUEUE_HH__
+ #define __CPU_O3_INST_QUEUE_HH__
+ 
++#include <bitset>
+ #include <list>
+ #include <map>
+ #include <queue>
+@@ -507,6 +508,9 @@ class InstructionQueue
+     /** Number of Total Threads*/
+     ThreadID numThreads;
+ 
++    /** Problem 2 IQ-03: extra issue-queue statistics enabled. */
++    const bool probe;
++
+     /** The total number of instructions that can be issued in one cycle. */
+     unsigned totalWidth;
+ 
+@@ -633,6 +637,27 @@ class InstructionQueue
+         statistics::Scalar fpAluAccesses;
+         statistics::Scalar vecAluAccesses;
+     } iqIOStats;
++
++    /** Problem 2 IQ-03 probe statistics (all zero unless iqProbe=True).
++     *  "Cycle" means one call of scheduleReadyInsts(), i.e. one IEW tick
++     *  of an active core. Event counts and unique-instruction counts are
++     *  kept separately because one instruction can fail several times. */
++    struct IQProbeStats : public statistics::Group
++    {
++        IQProbeStats(CPU *cpu, unsigned total_width, unsigned iq_entries);
++        statistics::Scalar cycles;
++        statistics::Vector dispatched;       // [nonMem, mem, nonSpec]
++        statistics::Vector dispatchRegReady; // [nonMem, mem]
++        statistics::Distribution issueWaitNonMem;
++        statistics::Distribution issueWaitMem;
++        statistics::Vector fuBlockCycles;    // per OpClass
++        statistics::Scalar fuBlockedInsts;   // unique instructions
++        statistics::Scalar fuBlockedOldest;  // oldest remaining ready inst
++        statistics::Scalar issuedBehindFuBlock;
++        statistics::Vector shortCycles;      // [noReady, fuBusy, fewReady]
++        statistics::Vector shortSlots;       // lost issue slots, same causes
++        statistics::Distribution occupancy;
++    } probeStats;
+ };
+ 
+ } // namespace o3

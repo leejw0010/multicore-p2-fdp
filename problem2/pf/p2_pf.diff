@@ -1,0 +1,83 @@
+diff --git a/src/cpu/o3/BaseO3CPU.py b/src/cpu/o3/BaseO3CPU.py
+index 3c477c1..f4c07ab 100644
+--- a/src/cpu/o3/BaseO3CPU.py
++++ b/src/cpu/o3/BaseO3CPU.py
+@@ -207,6 +207,12 @@ class BaseO3CPU(BaseCPU):
+     )
+     needsTSO = Param.Bool(False, "Enable TSO Memory model")
+ 
++    # --- Problem 2: cache prefetcher selection, read by the stdlib
++    # PrivateL1SharedL2CacheHierarchy when it builds the caches. An empty
++    # string keeps the stock prefetcher. Format: "<name>[:k=v,k=v...]".
++    p2L1DPf = Param.String("", "P2: L1D prefetcher spec ('' = stock)")
++    p2L2Pf = Param.String("", "P2: L2 prefetcher spec ('' = stock; core 0)")
++
+     recvRespThrottling = Param.Bool(
+         False, "Enable load receive response throttling in the LSQ"
+     )
+diff --git a/src/python/gem5/components/cachehierarchies/classic/private_l1_shared_l2_cache_hierarchy.py b/src/python/gem5/components/cachehierarchies/classic/private_l1_shared_l2_cache_hierarchy.py
+index c3c8df4..e4b95ff 100644
+--- a/src/python/gem5/components/cachehierarchies/classic/private_l1_shared_l2_cache_hierarchy.py
++++ b/src/python/gem5/components/cachehierarchies/classic/private_l1_shared_l2_cache_hierarchy.py
+@@ -139,6 +139,12 @@ class PrivateL1SharedL2CacheHierarchy(
+         self.l2bus = L2XBar()
+         self.l2cache = L2Cache(size=self._l2_size, assoc=self._l2_assoc)
+ 
++        # Problem 2: optional prefetcher override taken from core params.
++        cores = board.get_processor().get_cores()
++        for i, cpu in enumerate(cores):
++            _p2_set_prefetcher(self.l1dcaches[i], cpu, "p2L1DPf")
++        _p2_set_prefetcher(self.l2cache, cores[0], "p2L2Pf")
++
+         if board.has_coherent_io():
+             self._setup_io_cache(board)
+ 
+@@ -191,3 +197,48 @@ class PrivateL1SharedL2CacheHierarchy(
+         )
+         self.iocache.mem_side = self.membus.cpu_side_ports
+         self.iocache.cpu_side = board.get_mem_side_coherent_io_port()
++
++
++_P2_PF_ALIASES = {
++    "stride": "StridePrefetcher",
++    "tagged": "TaggedPrefetcher",
++    "bop": "BOPPrefetcher",
++    "spp": "SignaturePathPrefetcher",
++    "sppv2": "SignaturePathPrefetcherV2",
++    "ampm": "AMPMPrefetcher",
++    "dcpt": "DCPTPrefetcher",
++    "isb": "IrregularStreamBufferPrefetcher",
++    "stems": "STeMSPrefetcher",
++    "imp": "IndirectMemoryPrefetcher",
++    "sms": "SmsPrefetcher",
++}
++
++
++def _p2_set_prefetcher(cache, cpu, param: str) -> None:
++    """Problem 2: replace ``cache.prefetcher`` according to a core parameter.
++
++    The spec is "<name>[:key=value,...]"; "none" removes the prefetcher and
++    an empty spec (the default) leaves the stock configuration untouched.
++    """
++    import m5.objects
++    from m5.params import NULL
++
++    spec = str(getattr(cpu.get_simobject(), param, "") or "")
++    if not spec:
++        return
++    name, _, args = spec.partition(":")
++    if name == "none":
++        cache.prefetcher = NULL
++        return
++    kwargs = {}
++    for item in filter(None, args.split(",")):
++        key, value = item.split("=", 1)
++        if value in ("True", "False"):
++            kwargs[key] = value == "True"
++        else:
++            try:
++                kwargs[key] = int(value)
++            except ValueError:
++                kwargs[key] = value
++    cls = getattr(m5.objects, _P2_PF_ALIASES.get(name, name))
++    cache.prefetcher = cls(**kwargs)

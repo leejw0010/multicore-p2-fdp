@@ -1,0 +1,17 @@
+workload,variant,roi_started,roi_complete,console_entering_roi,console_leaving_roi,roi_ms,insts_M,active_Mcyc,busy_pct,fdp_intervals
+blackscholes,baseline,True,True,True,False,6.518,136.486,75.405,95.6 99.3 94.6 95.8,0
+blackscholes,l2_st3,True,True,True,False,10.294,136.526,75.414,60.6 62.9 59.9 60.6,0
+blackscholes,l2_fdp,True,True,True,False,10.294,136.526,75.414,60.6 62.9 59.9 60.6,0
+blackscholes,l2_srch,True,True,True,False,10.294,136.526,75.414,60.6 62.9 59.9 60.6,0
+canneal,baseline,True,True,True,False,102.073,273.893,1207.086,98.6 98.4 98.4 98.3,0
+canneal,l2_st3,True,True,True,False,102.133,273.914,1207.324,98.6 98.4 98.4 98.2,446
+canneal,l2_fdp,True,True,True,False,102.094,273.906,1207.156,98.6 98.4 98.4 98.3,443
+canneal,l2_srch,True,True,True,False,102.144,273.941,1207.758,98.6 98.4 98.4 98.3,446
+freqmine,baseline,True,True,True,False,199.931,1931.908,1677.982,63.8 93.8 61.0 61.0,0
+freqmine,l2_st3,True,True,True,False,198.607,1931.845,1661.892,63.2 94.8 60.5 60.1,416
+freqmine,l2_fdp,True,True,True,False,201.34,1939.773,1679.821,63.3 93.7 60.2 60.7,406
+freqmine,l2_srch,True,True,True,False,198.515,1930.206,1659.927,63.6 94.2 59.9 60.8,411
+streamcluster,baseline,True,True,False,False,618.979,5724.837,5299.988,79.8 25.7 80.1 99.5,0
+streamcluster,l2_st3,True,True,False,False,289.897,1675.916,3248.988,94.3 86.0 94.2 98.7,0
+streamcluster,l2_fdp,True,True,False,False,289.897,1675.916,3248.988,94.3 86.0 94.2 98.7,0
+streamcluster,l2_srch,True,True,False,False,289.897,1675.916,3248.988,94.3 86.0 94.2 98.7,0

@@ -1,0 +1,5 @@
+# Override for hosts without /dev/kvm (GCE VM without nested virtualization).
+# Use: COMPOSE_FILE=compose.yaml:compose.nokvm.yaml
+services:
+  simulator:
+    devices: !reset []

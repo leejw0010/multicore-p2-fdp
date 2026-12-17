@@ -1,0 +1,6 @@
+third_party/
+out/*
+!out/report.html
+__pycache__/
+.pytest_cache/
+*.egg-info/

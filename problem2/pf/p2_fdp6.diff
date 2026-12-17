@@ -1,0 +1,1169 @@
+diff --git a/src/cpu/o3/BaseO3CPU.py b/src/cpu/o3/BaseO3CPU.py
+index 3c477c1..3a0c50f 100644
+--- a/src/cpu/o3/BaseO3CPU.py
++++ b/src/cpu/o3/BaseO3CPU.py
+@@ -207,6 +207,17 @@ class BaseO3CPU(BaseCPU):
+     )
+     needsTSO = Param.Bool(False, "Enable TSO Memory model")
+ 
++    # --- Problem 2: cache prefetcher selection, read by the stdlib
++    # PrivateL1SharedL2CacheHierarchy when it builds the caches. An empty
++    # string keeps the stock prefetcher. Format: "<name>[:k=v,k=v...]".
++    p2L1DPf = Param.String("", "P2: L1D prefetcher spec ('' = stock)")
++    p2L2Pf = Param.String("", "P2: L2 prefetcher spec ('' = stock; core 0)")
++    # P2: DRAM response jitter for variability runs (core 0 is read).
++    p2MemJitterPs = Param.Unsigned(0, "P2: max DRAM response jitter (ps)")
++    p2MemJitterSeed = Param.Unsigned(1, "P2: DRAM jitter seed")
++    # P2: shared L2 size override in KiB for sensitivity runs (0 = config value; core 0 is read).
++    p2L2SizeKB = Param.Unsigned(0, "P2: L2 size override (KiB, 0 = keep)")
++
+     recvRespThrottling = Param.Bool(
+         False, "Enable load receive response throttling in the LSQ"
+     )
+diff --git a/src/mem/MemCtrl.py b/src/mem/MemCtrl.py
+index 215ae27..e6ad0c8 100644
+--- a/src/mem/MemCtrl.py
++++ b/src/mem/MemCtrl.py
+@@ -99,6 +99,12 @@ class MemCtrl(QoSMemCtrl):
+     static_frontend_latency = Param.Latency("10ns", "Static frontend latency")
+     static_backend_latency = Param.Latency("10ns", "Static backend latency")
+ 
++    # Problem 2: optional uniform random delay added to every response, to
++    # measure run-to-run variability (Alameldeen and Wood, HPCA 2003).
++    # 0 (default) leaves the controller unchanged.
++    p2_jitter = Param.Latency("0ns", "P2: max extra response delay")
++    p2_jitter_seed = Param.Unsigned(1, "P2: seed of the jitter generator")
++
+     command_window = Param.Latency("10ns", "Static backend latency")
+     disable_sanity_check = Param.Bool(False, "Disable port resp Q size check")
+ 
+diff --git a/src/mem/cache/base.cc b/src/mem/cache/base.cc
+index f6563e1..6ddf526 100644
+--- a/src/mem/cache/base.cc
++++ b/src/mem/cache/base.cc
+@@ -390,6 +390,15 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
+                 assert(pkt->req->requestorId() < system->maxRequestors());
+                 stats.cmdStats(pkt).mshrHits[pkt->req->requestorId()]++;
+ 
++                // P2 (FDP, HPCA'07 Sec. 3.1.2): a demand request that finds
++                // the block in flight because of a prefetch -> late prefetch.
++                // Only the first demand joining a prefetch-only MSHR counts.
++                if (prefetcher && pkt->isDemand() &&
++                    mshr->getNumTargets() == 1 &&
++                    mshr->getTarget()->pkt->cmd.isHWPrefetch()) {
++                    prefetcher->notifyLatePrefetch();
++                }
++
+                 // We use forward_time here because it is the same
+                 // considering new targets. We have multiple
+                 // requests for the same address here. It
+@@ -607,6 +616,12 @@ BaseCache::recvTimingResp(PacketPtr pkt)
+             writeAllocator->allocate() : mshr->allocOnFill();
+         blk = handleFill(pkt, blk, writebacks, allocate);
+         assert(blk != nullptr);
++        // P2: tell the prefetcher whether this fill was requested by a
++        // prefetch (the MSHR was allocated by the prefetcher).
++        if (prefetcher) {
++            prefetcher->fillFromPrefetch =
++                mshr->getTarget()->pkt->cmd.isHWPrefetch();
++        }
+         ppFill->notify(CacheAccessProbeArg(pkt, accessor));
+     }
+ 
+@@ -831,6 +846,10 @@ BaseCache::updateBlockData(CacheBlk *blk, const PacketPtr cpkt,
+         }
+     }
+ 
++    // P2: evictions/invalidations (no new data) also report whether the
++    // block still carried its prefetched bit (feedback directed prefetching)
++    data_update.hwPrefetched = blk->wasPrefetched();
++
+     // Actually perform the data update
+     if (cpkt) {
+         cpkt->writeDataToBlock(blk->data, blkSize);
+diff --git a/src/mem/cache/cache_probe_arg.hh b/src/mem/cache/cache_probe_arg.hh
+index 7658a3a..b891f4f 100644
+--- a/src/mem/cache/cache_probe_arg.hh
++++ b/src/mem/cache/cache_probe_arg.hh
+@@ -117,7 +117,7 @@ struct CacheDataUpdateProbeArg
+                             RequestorID _requestorID,
+                             CacheAccessor &_accessor)
+         : addr(_addr), isSecure(is_secure), requestorID(_requestorID),
+-          oldData(), newData(), accessor(_accessor)
++          oldData(), newData(), hwPrefetched(false), accessor(_accessor)
+     {
+     }
+ };
+diff --git a/src/mem/cache/prefetch/Prefetcher.py b/src/mem/cache/prefetch/Prefetcher.py
+index 1e9079c..3962cbc 100644
+--- a/src/mem/cache/prefetch/Prefetcher.py
++++ b/src/mem/cache/prefetch/Prefetcher.py
+@@ -731,6 +731,84 @@ class PIFPrefetcher(QueuedPrefetcher):
+         )
+ 
+ 
++class FeedbackStreamPrefetcher(QueuedPrefetcher):
++    """
++    Problem 2. POWER4-style stream prefetcher whose aggressiveness (prefetch
++    distance and degree) is either fixed or adjusted at run time by Feedback
++    Directed Prefetching (Srinath, Mutlu, Kim, Patt, HPCA 2007).
++    Defaults follow the paper (Tables 1 and 2, Sections 3.2 and 4.3).
++    """
++
++    type = "FeedbackStreamPrefetcher"
++    cxx_class = "gem5::prefetch::FeedbackStream"
++    cxx_header = "mem/cache/prefetch/feedback_stream.hh"
++
++    # Streams are trained on demand misses and advanced by demand accesses
++    # to the monitored region, so the prefetcher must also see cache hits.
++    prefetch_on_access = True
++    on_inst = False
++    queue_size = 128
++
++    num_streams = Param.Unsigned(64, "Number of stream tracking entries")
++    train_window = Param.Unsigned(
++        16, "Training misses must fall within +/- this many blocks"
++    )
++    startup_distance = Param.Unsigned(
++        1, "Initial distance of the end pointer past the last training miss"
++    )
++    level = Param.Unsigned(
++        3,
++        "Aggressiveness level 1..5 (Very Conservative .. Very Aggressive): "
++        "the fixed level if feedback is off, else the initial level",
++    )
++    feedback = Param.Bool(True, "Adjust the level with FDP feedback")
++    interval_evictions = Param.Unsigned(
++        8192, "Sampling interval length in cache evictions (T_interval)"
++    )
++    acc_high = Param.Float(0.75, "A_high")
++    acc_low = Param.Float(0.40, "A_low")
++    late_thresh = Param.Float(0.01, "T_lateness")
++    poll_thresh = Param.Float(0.005, "T_pollution")
++    filter_bits = Param.Unsigned(4096, "Pollution filter size in bits")
++    controller = Param.String(
++        "table",
++        "Aggressiveness controller when feedback is on: 'table' = Table 2 "
++        "of the paper (accuracy/lateness/pollution thresholds); 'search' = "
++        "miss-directed search (not in the paper): periodically measure the "
++        "demand miss ratio at the neighbouring levels and keep the best; "
++        "'bandit' = discounted UCB over the five levels (not in the paper; "
++        "after Gerogiannis and Torrellas, MICRO 2023), reward = minus the "
++        "interval's demand miss ratio, normalised by its running mean",
++    )
++    search_hold = Param.Unsigned(
++        8, "search: intervals spent at the chosen level between probes"
++    )
++    search_warmup = Param.Unsigned(
++        1, "search: intervals discarded after each level change in a probe"
++    )
++    search_eps = Param.Float(
++        0.02, "search: relative miss-ratio gain needed to change level"
++    )
++    bandit_gamma = Param.Float(
++        0.97, "bandit: discount factor applied to every arm at each step"
++    )
++    bandit_c = Param.Float(0.05, "bandit: exploration weight of the UCB term")
++    bandit_warmup = Param.Unsigned(
++        1, "bandit: intervals discarded after each level change"
++    )
++    filter_clear_on_miss = Param.Bool(
++        False,
++        "Reset the pollution filter bit when a demand miss finds it set, "
++        "so that one eviction is charged at most once (not in the paper)",
++    )
++    late_counts_dropped = Param.Bool(
++        False,
++        "Also count as late the prefetch candidates that were dropped "
++        "because a demand miss for the block was already outstanding "
++        "(not in the paper; for sensitivity studies)",
++    )
++
++
+ class FetchDirectedPrefetcher(BasePrefetcher):
+     type = "FetchDirectedPrefetcher"
+     cxx_class = "gem5::prefetch::FetchDirectedPrefetcher"
+diff --git a/src/mem/cache/prefetch/SConscript b/src/mem/cache/prefetch/SConscript
+index ad00d6c..2ffe9a7 100644
+--- a/src/mem/cache/prefetch/SConscript
++++ b/src/mem/cache/prefetch/SConscript
+@@ -37,7 +37,7 @@ SimObject('Prefetcher.py', sim_objects=[
+     'DeltaCorrelatingPredictionTables', 'DCPTPrefetcher',
+     'IrregularStreamBufferPrefetcher', 'SlimAMPMPrefetcher',
+     'BOPPrefetcher', 'SBOOEPrefetcher', 'STeMSPrefetcher', 'PIFPrefetcher',
+-    'FetchDirectedPrefetcher'
++    'FetchDirectedPrefetcher', 'FeedbackStreamPrefetcher'
+     ])
+ 
+ Source('access_map_pattern_matching.cc')
+@@ -58,3 +58,4 @@ Source('spatio_temporal_memory_streaming.cc')
+ Source('stride.cc')
+ Source('tagged.cc')
+ Source('fdp.cc')
++Source('feedback_stream.cc')
+diff --git a/src/mem/cache/prefetch/base.hh b/src/mem/cache/prefetch/base.hh
+index 3b54556..b8f70af 100644
+--- a/src/mem/cache/prefetch/base.hh
++++ b/src/mem/cache/prefetch/base.hh
+@@ -400,6 +400,19 @@ class Base : public ClockedObject
+     virtual void notifyEvict(const EvictionInfo &info)
+     {}
+ 
++    /**
++     * P2: a demand request hit an MSHR that was allocated by a prefetch
++     * (the prefetch was late). Called by the cache.
++     */
++    virtual void notifyLatePrefetch() {}
++
++    /** P2: prefetches handed to the cache but dropped as redundant. */
++    uint64_t droppedPrefetches = 0;
++    /** P2: set by the cache just before the Fill notification. */
++    bool fillFromPrefetch = false;
++    /** P2: ... of which a demand miss was already outstanding. */
++    uint64_t droppedInMshrPrefetches = 0;
++
+     virtual PacketPtr getPacket() = 0;
+ 
+     virtual Tick nextPrefetchReadyTime() const = 0;
+@@ -420,18 +433,22 @@ class Base : public ClockedObject
+     pfHitInCache()
+     {
+         prefetchStats.pfHitInCache++;
++        droppedPrefetches++;
+     }
+ 
+     void
+     pfHitInMSHR()
+     {
+         prefetchStats.pfHitInMSHR++;
++        droppedPrefetches++;
++        droppedInMshrPrefetches++;
+     }
+ 
+     void
+     pfHitInWB()
+     {
+         prefetchStats.pfHitInWB++;
++        droppedPrefetches++;
+     }
+ 
+     /**
+diff --git a/src/mem/cache/prefetch/feedback_stream.cc b/src/mem/cache/prefetch/feedback_stream.cc
+new file mode 100644
+index 0000000..9f8d6c4
+--- /dev/null
++++ b/src/mem/cache/prefetch/feedback_stream.cc
+@@ -0,0 +1,549 @@
++/*
++ * Problem 2: stream prefetcher with Feedback Directed Prefetching
++ * (HPCA 2007). See feedback_stream.hh for scope and deviations.
++ */
++
++#include "mem/cache/prefetch/feedback_stream.hh"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++
++#include "base/intmath.hh"
++#include "base/logging.hh"
++#include "sim/system.hh"
++#include "params/FeedbackStreamPrefetcher.hh"
++
++namespace gem5
++{
++
++namespace prefetch
++{
++
++namespace
++{
++/** Table 1: {Prefetch Distance, Prefetch Degree} for levels 1..5. */
++const int levelDistance[6] = {0, 4, 8, 16, 32, 64};
++const int levelDegree[6] = {0, 1, 1, 2, 4, 4};
++} // anonymous namespace
++
++FeedbackStream::FeedbackStats::FeedbackStats(statistics::Group *parent)
++  : statistics::Group(parent, "fdp"),
++    ADD_STAT(intervals, statistics::units::Count::get(),
++             "sampling intervals completed"),
++    ADD_STAT(levelIntervals, statistics::units::Count::get(),
++             "intervals that started at each aggressiveness level"),
++    ADD_STAT(decisions, statistics::units::Count::get(),
++             "end-of-interval decisions"),
++    ADD_STAT(late, statistics::units::Count::get(),
++             "demand requests that hit a prefetch MSHR (late prefetches)"),
++    ADD_STAT(pollutionMisses, statistics::units::Count::get(),
++             "demand misses attributed to the prefetcher by the filter"),
++    ADD_STAT(demandMisses, statistics::units::Count::get(),
++             "demand misses observed"),
++    ADD_STAT(filterSets, statistics::units::Count::get(),
++             "demand-fetched blocks evicted by a prefetch fill"),
++    ADD_STAT(streamAllocs, statistics::units::Count::get(),
++             "stream entries allocated"),
++    ADD_STAT(streamTrained, statistics::units::Count::get(),
++             "stream entries that reached Monitor and Request"),
++    ADD_STAT(triggers, statistics::units::Count::get(),
++             "demand accesses that hit a monitored region"),
++    ADD_STAT(finalLevel, statistics::units::Count::get(),
++             "aggressiveness level at the time of the stats dump"),
++    ADD_STAT(searchProbes, statistics::units::Count::get(),
++             "search controller: completed probes"),
++    ADD_STAT(searchMoves, statistics::units::Count::get(),
++             "search controller: probe outcomes (down, stay, up)"),
++    ADD_STAT(banditSteps, statistics::units::Count::get(),
++             "bandit controller: measured intervals (arm updates)"),
++    ADD_STAT(banditSwitches, statistics::units::Count::get(),
++             "bandit controller: level changes"),
++    ADD_STAT(pollTrigger, statistics::units::Count::get(),
++             "pollution misses by the core that triggered the polluting "
++             "prefetch: same core as the miss, other core, unknown"),
++    ADD_STAT(pollExact, statistics::units::Count::get(),
++             "pollution misses whose block is the block the prefetch "
++             "evicted (not a filter alias)"),
++    ADD_STAT(pollVictim, statistics::units::Count::get(),
++             "pollution misses by the last demand user of the evicted "
++             "block: missing core, other core, unknown"),
++    ADD_STAT(pollTrue, statistics::units::Count::get(),
++             "exact pollution misses: demand misses to a block a prefetch "
++             "fill evicted (any delay), by trigger core: same, other, unknown"),
++    ADD_STAT(pfEvictedDropped, statistics::units::Count::get(),
++             "exact-record entries discarded when the table was reset")
++{
++    searchMoves.init(3);
++    pollTrigger.init(3);
++    pollVictim.init(3);
++    pollTrue.init(3);
++    levelIntervals.init(6);
++    decisions.init(3);
++    decisions.subname(0, "decrement");
++    decisions.subname(1, "noChange");
++    decisions.subname(2, "increment");
++}
++
++FeedbackStream::FeedbackStream(const FeedbackStreamPrefetcherParams &p)
++  : Queued(p), streams(p.num_streams),
++    trainWindow(p.train_window), startupDistance(p.startup_distance),
++    feedback(p.feedback), intervalEvictions(p.interval_evictions),
++    accHigh(p.acc_high), accLow(p.acc_low),
++    lateThresh(p.late_thresh), pollThresh(p.poll_thresh),
++    lateCountsDropped(p.late_counts_dropped),
++    filterClearOnMiss(p.filter_clear_on_miss),
++    searchController(p.controller == "search"),
++    searchHold(p.search_hold), searchWarmup(p.search_warmup),
++    searchEps(p.search_eps),
++    banditController(p.controller == "bandit"),
++    banditGamma(p.bandit_gamma), banditC(p.bandit_c),
++    banditWarmup(p.bandit_warmup),
++    level(p.level), filter(p.filter_bits, false), fstats(this)
++{
++    fatal_if(level < 1 || level > 5, "level must be in 1..5");
++    fatal_if(p.filter_bits == 0 || (p.filter_bits & (p.filter_bits - 1)),
++             "filter_bits must be a power of two");
++    fatal_if(p.num_streams == 0, "num_streams must be positive");
++    fatal_if(p.controller != "table" && p.controller != "search" &&
++             p.controller != "bandit",
++             "controller must be 'table', 'search' or 'bandit'");
++    fatal_if(p.bandit_gamma <= 0.0 || p.bandit_gamma > 1.0,
++             "bandit_gamma must be in (0, 1]");
++    best = level;
++    holdLeft = searchHold;
++    fstats.finalLevel = level;
++    userTag.assign(65536, MaxAddr);
++    userCore.assign(65536, -1);
++    filterVictim.assign(filter.size(), MaxAddr);
++    filterPfCore.assign(filter.size(), -1);
++    filterVictimCore.assign(filter.size(), -1);
++}
++
++int
++FeedbackStream::coreOf(RequestorID id)
++{
++    auto it = coreIds.find(id);
++    if (it != coreIds.end())
++        return it->second;
++    int core = -1;
++    if (system) {
++        const std::string name = system->getRequestorName(id);
++        size_t pos = std::string::npos;
++        size_t len = 0;
++        for (const char *key : {"start", "caches"}) {
++            const size_t p = name.rfind(key);
++            if (p != std::string::npos &&
++                (pos == std::string::npos || p > pos)) {
++                pos = p;
++                len = std::string(key).size();
++            }
++        }
++        if (pos != std::string::npos) {
++            size_t i = pos + len;
++            int v = 0;
++            bool digits = false;
++            while (i < name.size() && name[i] >= '0' && name[i] <= '9') {
++                v = v * 10 + (name[i] - '0');
++                digits = true;
++                i++;
++            }
++            if (digits && v < 127)
++                core = v;
++        }
++    }
++    coreIds[id] = core;
++    return core;
++}
++
++unsigned
++FeedbackStream::filterIndex(Addr paddr) const
++{
++    // Figure 4: CacheBlockAddress[11:0] xor CacheBlockAddress[23:12]
++    const Addr blk = paddr >> lBlkSize;
++    if (filter.size() <= 4096)
++        return ((blk & 0xfff) ^ ((blk >> 12) & 0xfff)) & (filter.size() - 1);
++    // Larger filters (not in the paper): fold the block address in
++    // index-width pieces so that all index bits are used.
++    const unsigned bits = floorLog2(filter.size());
++    Addr idx = 0;
++    for (Addr v = blk; v; v >>= bits)
++        idx ^= v;
++    return idx & (filter.size() - 1);
++}
++
++FeedbackStream::Stream *
++FeedbackStream::findVictim()
++{
++    Stream *victim = &streams[0];
++    for (auto &s : streams) {
++        if (s.state == Invalid)
++            return &s;
++        if (s.lastUse < victim->lastUse)
++            victim = &s;
++    }
++    return victim;
++}
++
++void
++FeedbackStream::calculatePrefetch(const PrefetchInfo &pfi,
++                                  std::vector<AddrPriority> &addresses,
++                                  const CacheAccessor &cache)
++{
++    const bool miss = pfi.isCacheMiss();
++    const bool secure = pfi.isSecure();
++    const int64_t blk = (int64_t)(pfi.getAddr() >> lBlkSize);
++
++    accessInterval++;
++    const int reqCore = coreOf(pfi.getRequestorId());
++    {
++        const Addr ub = pfi.getPaddr() >> lBlkSize;
++        userTag[ub & 0xffff] = ub;
++        userCore[ub & 0xffff] = reqCore;
++    }
++    if (miss) {
++        auto pe = pfEvicted.find(pfi.getPaddr() >> lBlkSize);
++        if (pe != pfEvicted.end()) {
++            const int pc = pe->second;
++            fstats.pollTrue[pc < 0 || reqCore < 0 ? 2
++                            : (pc == reqCore ? 0 : 1)]++;
++            pfEvicted.erase(pe);
++        }
++        // Sec. 3.1.3: demand-total and pollution-total
++        demandInterval++;
++        fstats.demandMisses++;
++        const unsigned fidx = filterIndex(pfi.getPaddr());
++        if (filter[fidx]) {
++            pollutionInterval++;
++            fstats.pollutionMisses++;
++            const int pc = filterPfCore[fidx];
++            fstats.pollTrigger[pc < 0 || reqCore < 0 ? 2
++                               : (pc == reqCore ? 0 : 1)]++;
++            if (filterVictim[fidx] == (pfi.getPaddr() >> lBlkSize))
++                fstats.pollExact++;
++            const int vc = filterVictimCore[fidx];
++            fstats.pollVictim[vc < 0 || reqCore < 0 ? 2
++                              : (vc == reqCore ? 0 : 1)]++;
++            if (filterClearOnMiss)
++                filter[fidx] = false;
++        }
++    }
++
++    // Monitor and Request: a demand access inside a monitored region
++    for (auto &s : streams) {
++        if (s.state != Monitor || s.secure != secure)
++            continue;
++        const bool inside = s.dir > 0 ? (blk >= s.start && blk <= s.end)
++                                      : (blk <= s.start && blk >= s.end);
++        if (!inside)
++            continue;
++        const int distance = levelDistance[level];
++        const int degree = levelDegree[level];
++        for (int i = 0; i < degree; i++) {
++            s.end += s.dir;
++            if (s.end < 0)
++                break;
++            addresses.push_back(AddrPriority((Addr)s.end << lBlkSize, 0));
++            if (pfTrigger.size() > (1u << 20))
++                pfTrigger.clear();
++            pfTrigger[(Addr)s.end] = (int8_t)reqCore;
++        }
++        // Footnote 5: only the end pointer moves until the region is as
++        // large as the Prefetch Distance, then both move together.
++        if (std::llabs(s.end - s.start) > distance)
++            s.start = s.end - (int64_t)s.dir * distance;
++        s.lastUse = ++useClock;
++        fstats.triggers++;
++        return;
++    }
++
++    // Allocation and training use demand misses only
++    if (!miss)
++        return;
++
++    for (auto &s : streams) {
++        if ((s.state != Allocated && s.state != Training) ||
++            s.secure != secure)
++            continue;
++        if (std::llabs(blk - s.first) > trainWindow)
++            continue;
++        if (s.state == Allocated) {
++            if (blk == s.first)
++                return;
++            s.dir = blk > s.first ? 1 : -1;
++            s.last = blk;
++            s.state = Training;
++        } else {
++            if (blk == s.last)
++                return;
++            const int d = blk > s.last ? 1 : -1;
++            if (d == s.dir) {
++                s.state = Monitor;
++                s.start = s.first;
++                s.end = blk + (int64_t)s.dir * startupDistance;
++                fstats.streamTrained++;
++            } else {
++                s.dir = d;
++            }
++            s.last = blk;
++        }
++        s.lastUse = ++useClock;
++        return;
++    }
++
++    Stream *v = findVictim();
++    *v = Stream();
++    v->state = Allocated;
++    v->first = blk;
++    v->last = blk;
++    v->secure = secure;
++    v->lastUse = ++useClock;
++    fstats.streamAllocs++;
++}
++
++void
++FeedbackStream::notifyEvict(const CacheDataUpdateProbeArg &info)
++{
++    evictTick = curTick();
++    evictAddr = info.addr;
++    evictWasDemand = !info.hwPrefetched;
++}
++
++void
++FeedbackStream::notifyFill(const CacheAccessProbeArg &acc)
++{
++    // A replacement shows up as an eviction followed, in the same event,
++    // by the fill that caused it.
++    const bool replaced = (evictTick == curTick());
++    evictTick = MaxTick;
++
++    if (fillFromPrefetch) {
++        int pc = -1;
++        auto it = pfTrigger.find(acc.pkt->getAddr() >> lBlkSize);
++        if (it != pfTrigger.end()) {
++            pc = it->second;
++            pfTrigger.erase(it);
++        }
++        // The prefetched block is cached again: not a pollution candidate.
++        pfEvicted.erase(acc.pkt->getAddr() >> lBlkSize);
++        if (replaced && evictWasDemand) {
++            const unsigned fidx = filterIndex(evictAddr);
++            filter[fidx] = true;
++            fstats.filterSets++;
++            const Addr vb = evictAddr >> lBlkSize;
++            filterVictim[fidx] = vb;
++            filterPfCore[fidx] = (int8_t)pc;
++            filterVictimCore[fidx] =
++                userTag[vb & 0xffff] == vb ? userCore[vb & 0xffff] : -1;
++            if (pfEvicted.size() >= (1u << 23)) {
++                fstats.pfEvictedDropped += pfEvicted.size();
++                pfEvicted.clear();
++            }
++            pfEvicted[vb] = (int8_t)pc;
++        }
++        filter[filterIndex(acc.pkt->getAddr())] = false;
++    }
++
++    if (replaced && ++evictionCount >= intervalEvictions)
++        endInterval();
++}
++
++void
++FeedbackStream::notifyLatePrefetch()
++{
++    lateInterval++;
++    fstats.late++;
++}
++
++void
++FeedbackStream::endInterval()
++{
++    const uint64_t issued = issuedPrefetches - issuedSnap;
++    const uint64_t dropped = droppedPrefetches - droppedSnap;
++    const uint64_t used = usefulPrefetches - usefulSnap;
++    const uint64_t sent = issued > dropped ? issued - dropped : 0;
++    uint64_t late = lateInterval;
++    if (lateCountsDropped)
++        late += droppedInMshrPrefetches - droppedInMshrSnap;
++
++    // Equation 1
++    sentCtr = sentCtr / 2 + sent / 2.0;
++    usedCtr = usedCtr / 2 + used / 2.0;
++    lateCtr = lateCtr / 2 + late / 2.0;
++    pollutionCtr = pollutionCtr / 2 + pollutionInterval / 2.0;
++    demandCtr = demandCtr / 2 + demandInterval / 2.0;
++
++    issuedSnap = issuedPrefetches;
++    droppedSnap = droppedPrefetches;
++    droppedInMshrSnap = droppedInMshrPrefetches;
++    usefulSnap = usefulPrefetches;
++    const double miss_ratio =
++        accessInterval ? (double)demandInterval / accessInterval : 0.0;
++    accessInterval = 0;
++    evictionCount = 0;
++    lateInterval = 0;
++    pollutionInterval = 0;
++    demandInterval = 0;
++
++    fstats.intervals++;
++    fstats.levelIntervals[level]++;
++
++    if (!feedback)
++        return;
++
++    if (searchController) {
++        searchStep(miss_ratio);
++        fstats.finalLevel = level;
++        return;
++    }
++
++    if (banditController) {
++        banditStep(miss_ratio);
++        fstats.finalLevel = level;
++        return;
++    }
++
++    const double accuracy = sentCtr > 0 ? usedCtr / sentCtr : 0.0;
++    const double lateness =
++        (usedCtr + lateCtr) > 0 ? lateCtr / (usedCtr + lateCtr) : 0.0;
++    const double pollution = demandCtr > 0 ? pollutionCtr / demandCtr : 0.0;
++
++    const bool is_late = lateness > lateThresh;
++    const bool polluting = pollution > pollThresh;
++
++    // Table 2
++    int delta;
++    if (accuracy >= accHigh) {
++        delta = is_late ? +1 : (polluting ? -1 : 0);
++    } else if (accuracy >= accLow) {
++        delta = polluting ? -1 : (is_late ? +1 : 0);
++    } else {
++        delta = (is_late || polluting) ? -1 : 0;
++    }
++
++    fstats.decisions[delta + 1]++;
++    level += delta;
++    if (level < 1)
++        level = 1;
++    if (level > 5)
++        level = 5;
++    fstats.finalLevel = level;
++}
++
++void
++FeedbackStream::startVisit()
++{
++    level = candidates[candIdx];
++    warmLeft = searchWarmup;
++}
++
++void
++FeedbackStream::searchStep(double cost)
++{
++    // Holding the chosen level.
++    if (candidates.empty()) {
++        if (holdLeft > 0 && --holdLeft > 0)
++            return;
++        // Start a probe. The current level is measured first, so its
++        // sample needs no warm-up after a hold.
++        candidates.push_back(best);
++        if (best > 1)
++            candidates.push_back(best - 1);
++        if (best < 5)
++            candidates.push_back(best + 1);
++        candCost.assign(candidates.size(), 0.0);
++        candIdx = 0;
++        level = best;
++        warmLeft = 0;
++        return;
++    }
++
++    // Probing: the interval that just ended ran at candidates[candIdx].
++    if (warmLeft > 0) {
++        warmLeft--;
++        return;
++    }
++    candCost[candIdx] = cost;
++    if (++candIdx < candidates.size()) {
++        startVisit();
++        return;
++    }
++
++    // Probe complete: move only for a gain above searchEps.
++    int winner = 0;
++    for (unsigned i = 1; i < candidates.size(); i++) {
++        if (candCost[i] < candCost[winner])
++            winner = i;
++    }
++    if (winner != 0 && candCost[winner] >= candCost[0] * (1.0 - searchEps))
++        winner = 0;
++    const int next = candidates[winner];
++    fstats.searchProbes++;
++    fstats.searchMoves[next < best ? 0 : (next == best ? 1 : 2)]++;
++    best = next;
++    level = best;
++    candidates.clear();
++    // One extra interval so the first hold interval after a change
++    // is not the baseline sample of the next probe.
++    holdLeft = searchHold + (winner != 0 ? searchWarmup : 0);
++}
++
++void
++FeedbackStream::banditStep(double miss_ratio)
++{
++    // The interval that just ended ran at `level`.
++    if (banditWarmLeft > 0) {
++        banditWarmLeft--;
++        return;
++    }
++
++    // Reward: minus the miss ratio relative to its running mean (EWMA,
++    // weight 1/8), so the UCB weight does not depend on the program
++    // phase's absolute miss ratio.
++    missRef = missRef < 0 ? miss_ratio : missRef + (miss_ratio - missRef) / 8;
++    const double reward = missRef > 0 ? -miss_ratio / missRef : 0.0;
++    for (int k = 1; k <= 5; k++) {
++        banditN[k] *= banditGamma;
++        banditS[k] *= banditGamma;
++    }
++    banditN[level] += 1.0;
++    banditS[level] += reward;
++    banditTried[level] = true;
++    fstats.banditSteps++;
++
++    // Untried arms first, nearest to the current level first.
++    int next = 0;
++    static const int order[5] = {3, 2, 4, 1, 5};
++    for (int k : order) {
++        if (!banditTried[k]) {
++            next = k;
++            break;
++        }
++    }
++    if (next == 0) {
++        double total = 0;
++        for (int k = 1; k <= 5; k++)
++            total += banditN[k];
++        const double ln_total = std::log(std::max(total, 1.0));
++        double best_score = 0;
++        for (int k = 1; k <= 5; k++) {
++            const double n = std::max(banditN[k], 1e-9);
++            const double score =
++                banditS[k] / n + banditC * std::sqrt(ln_total / n);
++            // Ties keep the current level, then the lower level.
++            if (next == 0 || score > best_score ||
++                (score == best_score && k == level)) {
++                next = k;
++                best_score = score;
++            }
++        }
++    }
++    if (next != level) {
++        level = next;
++        banditWarmLeft = banditWarmup;
++        fstats.banditSwitches++;
++    }
++}
++
++} // namespace prefetch
++} // namespace gem5
+diff --git a/src/mem/cache/prefetch/feedback_stream.hh b/src/mem/cache/prefetch/feedback_stream.hh
+new file mode 100644
+index 0000000..030ea51
+--- /dev/null
++++ b/src/mem/cache/prefetch/feedback_stream.hh
+@@ -0,0 +1,222 @@
++/*
++ * Problem 2: stream prefetcher with Feedback Directed Prefetching.
++ *
++ * Re-implementation, from the paper text, of
++ *   S. Srinath, O. Mutlu, H. Kim, Y. N. Patt, "Feedback Directed
++ *   Prefetching: Improving the Performance and Bandwidth-Efficiency of
++ *   Hardware Prefetchers", HPCA 2007.
++ *
++ * What is modelled
++ *  - Sec. 2.1 stream prefetcher: tracking entries with the states
++ *    Invalid / Allocated / Training / Monitor-and-Request, direction
++ *    trained by the two misses that follow the allocating miss within
++ *    +/- 16 blocks, start/end pointers, Prefetch Distance and Degree.
++ *  - Sec. 3.1 feedback: accuracy (used / sent), lateness (demand request
++ *    that finds a prefetch MSHR), pollution (4096-bit filter indexed by
++ *    block address [11:0] xor [23:12]).
++ *  - Sec. 3.2 sampling: an interval ends after T_interval evictions and
++ *    every counter becomes old/2 + interval/2.
++ *  - Sec. 3.3.1 / Tables 1 and 2: five aggressiveness levels selected by
++ *    a saturating counter updated from the three metrics.
++ *
++ * Differences from the paper (also listed in the project notes)
++ *  - The cache insertion policy of Sec. 3.3.2 is not modelled; prefetched
++ *    blocks are inserted like any other block (the paper's baseline).
++ *  - The paper prefetches into the last-level cache; this object can be
++ *    attached to any gem5 cache and uses that cache's events.
++ *  - "Sent to memory" is counted when the cache accepts a prefetch into
++ *    an MSHR (candidates already cached or in flight are not counted).
++ *  - Lateness is late / (used + late): in gem5 a block whose prefetch was
++ *    late is not marked prefetched, so it never reaches the used counter.
++ *  - The start-up distance is not specified in the paper; it is a
++ *    parameter (default 1 block).
++ */
++
++#ifndef __MEM_CACHE_PREFETCH_FEEDBACK_STREAM_HH__
++#define __MEM_CACHE_PREFETCH_FEEDBACK_STREAM_HH__
++
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
++
++#include "base/statistics.hh"
++#include "base/types.hh"
++#include "mem/cache/prefetch/queued.hh"
++
++namespace gem5
++{
++
++struct FeedbackStreamPrefetcherParams;
++
++namespace prefetch
++{
++
++class FeedbackStream : public Queued
++{
++  protected:
++    enum State : uint8_t { Invalid, Allocated, Training, Monitor };
++
++    struct Stream
++    {
++        State state = Invalid;
++        /** +1 ascending, -1 descending. */
++        int dir = 0;
++        /** Block number of the miss that allocated the entry. */
++        int64_t first = 0;
++        /** Block number of the latest training miss. */
++        int64_t last = 0;
++        /** Monitored region [start, end] (in stream direction). */
++        int64_t start = 0;
++        int64_t end = 0;
++        bool secure = false;
++        uint64_t lastUse = 0;
++    };
++
++    std::vector<Stream> streams;
++    uint64_t useClock = 0;
++
++    const int trainWindow;
++    const int startupDistance;
++    const bool feedback;
++    const uint64_t intervalEvictions;
++    const double accHigh;
++    const double accLow;
++    const double lateThresh;
++    const double pollThresh;
++    const bool lateCountsDropped;
++    const bool filterClearOnMiss;
++    const bool searchController;
++    const unsigned searchHold;
++    const unsigned searchWarmup;
++    const double searchEps;
++    const bool banditController;
++    const double banditGamma;
++    const double banditC;
++    const unsigned banditWarmup;
++
++    /** Dynamic Configuration Counter, 1..5. */
++    int level;
++
++    /** Pollution filter. */
++    std::vector<bool> filter;
++    unsigned filterIndex(Addr paddr) const;
++
++    /** Latest eviction, matched with the fill handled at the same tick. */
++    Tick evictTick = MaxTick;
++    Addr evictAddr = 0;
++    bool evictWasDemand = false;
++
++    /** Raw event counters since the start of the interval. */
++    uint64_t evictionCount = 0;
++    uint64_t lateInterval = 0;
++    uint64_t pollutionInterval = 0;
++    uint64_t demandInterval = 0;
++    /** Snapshots of the base-class counters at the start of the interval. */
++    uint64_t issuedSnap = 0;
++    uint64_t droppedSnap = 0;
++    uint64_t droppedInMshrSnap = 0;
++    uint64_t usefulSnap = 0;
++
++    /** Smoothed counters (Equation 1 of the paper). */
++    double sentCtr = 0, usedCtr = 0, lateCtr = 0;
++    double pollutionCtr = 0, demandCtr = 0;
++
++    /** Demand accesses seen since the start of the interval. */
++    uint64_t accessInterval = 0;
++
++    /**
++     * Miss-directed search state. The controller holds `best` for
++     * searchHold intervals, then visits the candidate levels
++     * {best-1, best, best+1}; each visit lasts searchWarmup discarded
++     * intervals plus one measured interval.
++     */
++    int best = 0;
++    unsigned holdLeft = 0;
++    std::vector<int> candidates;
++    std::vector<double> candCost;
++    unsigned candIdx = 0;
++    unsigned warmLeft = 0;
++    void searchStep(double cost);
++
++    /**
++     * Discounted UCB bandit (Garivier and Moulines 2011; hardware use as in
++     * Gerogiannis and Torrellas, MICRO 2023). Arms are the levels 1..5.
++     * After each measured interval every arm's discounted play count and
++     * reward sum are multiplied by banditGamma, the played arm adds 1 and
++     * its reward, and the next level maximises mean + c*sqrt(ln n / n_k).
++     * Untried arms are played first. The first banditWarmup intervals
++     * after a level change are not measured.
++     */
++    double banditN[6] = {0, 0, 0, 0, 0, 0};
++    double banditS[6] = {0, 0, 0, 0, 0, 0};
++    bool banditTried[6] = {false, false, false, false, false, false};
++    double missRef = -1.0;
++    unsigned banditWarmLeft = 0;
++    void banditStep(double miss_ratio);
++    void startVisit();
++
++    void endInterval();
++    Stream *findVictim();
++
++    /**
++     * Pollution attribution (analysis only, stats; no effect on prefetch
++     * decisions). For every filter entry set by a prefetch fill we keep
++     * the evicted block, the core whose demand access triggered that
++     * prefetch, and the core that last demanded the evicted block. A
++     * demand miss that hits a set filter bit is then classified by the
++     * missing core. Cores are numbered from the requestor name
++     * (".../start<N>.core..." or ".../<x>caches<N>..."); -1 = unknown.
++     */
++    int coreOf(RequestorID id);
++    std::unordered_map<RequestorID, int> coreIds;
++    std::unordered_map<Addr, int8_t> pfTrigger;
++    std::vector<Addr> userTag;
++    std::vector<int8_t> userCore;
++    std::vector<Addr> filterVictim;
++    std::vector<int8_t> filterPfCore;
++    std::vector<int8_t> filterVictimCore;
++    /** Exact record (no filter): demand blocks evicted by a prefetch fill
++     *  and not yet re-referenced, with the core that triggered it. */
++    std::unordered_map<Addr, int8_t> pfEvicted;
++
++    struct FeedbackStats : public statistics::Group
++    {
++        FeedbackStats(statistics::Group *parent);
++        statistics::Scalar intervals;
++        statistics::Vector levelIntervals;
++        statistics::Vector decisions;
++        statistics::Scalar late;
++        statistics::Scalar pollutionMisses;
++        statistics::Scalar demandMisses;
++        statistics::Scalar filterSets;
++        statistics::Scalar streamAllocs;
++        statistics::Scalar streamTrained;
++        statistics::Scalar triggers;
++        statistics::Scalar finalLevel;
++        statistics::Scalar searchProbes;
++        statistics::Vector searchMoves;
++        statistics::Scalar banditSteps;
++        statistics::Scalar banditSwitches;
++        statistics::Vector pollTrigger;
++        statistics::Scalar pollExact;
++        statistics::Vector pollVictim;
++        statistics::Vector pollTrue;
++        statistics::Scalar pfEvictedDropped;
++    } fstats;
++
++  public:
++    FeedbackStream(const FeedbackStreamPrefetcherParams &p);
++
++    void calculatePrefetch(const PrefetchInfo &pfi,
++                           std::vector<AddrPriority> &addresses,
++                           const CacheAccessor &cache) override;
++
++    void notifyFill(const CacheAccessProbeArg &acc) override;
++    void notifyEvict(const CacheDataUpdateProbeArg &info) override;
++    void notifyLatePrefetch() override;
++};
++
++} // namespace prefetch
++} // namespace gem5
++
++#endif // __MEM_CACHE_PREFETCH_FEEDBACK_STREAM_HH__
+diff --git a/src/mem/mem_ctrl.cc b/src/mem/mem_ctrl.cc
+index 97c7741..0ccd259 100644
+--- a/src/mem/mem_ctrl.cc
++++ b/src/mem/mem_ctrl.cc
+@@ -75,6 +75,8 @@ MemCtrl::MemCtrl(const MemCtrlParams &p) :
+     memSchedPolicy(p.mem_sched_policy),
+     frontendLatency(p.static_frontend_latency),
+     backendLatency(p.static_backend_latency),
++    p2Jitter(p.p2_jitter),
++    p2Rng(Random::genRandom((uint32_t)p.p2_jitter_seed)),
+     commandWindow(p.command_window),
+     prevArrival(0),
+     stats(*this)
+@@ -641,6 +643,8 @@ MemCtrl::accessAndRespond(PacketPtr pkt, Tick static_latency,
+         // number of data beats.
+         Tick response_time = curTick() + static_latency + pkt->headerDelay +
+                              pkt->payloadDelay;
++        if (p2Jitter)
++            response_time += p2Rng->random<Tick>(0, p2Jitter);
+         // Here we reset the timing of the packet before sending it out.
+         pkt->headerDelay = pkt->payloadDelay = 0;
+ 
+diff --git a/src/mem/mem_ctrl.hh b/src/mem/mem_ctrl.hh
+index 917798f..8c1e410 100644
+--- a/src/mem/mem_ctrl.hh
++++ b/src/mem/mem_ctrl.hh
+@@ -53,6 +53,7 @@
+ #include <vector>
+ 
+ #include "base/callback.hh"
++#include "base/random.hh"
+ #include "base/statistics.hh"
+ #include "enums/MemSched.hh"
+ #include "mem/qos/mem_ctrl.hh"
+@@ -538,6 +539,10 @@ class MemCtrl : public qos::MemCtrl
+      */
+     const Tick backendLatency;
+ 
++    /** P2: maximum uniform extra response delay (0 = off) and its RNG. */
++    const Tick p2Jitter;
++    Random::RandomPtr p2Rng;
++
+     /**
+      * Length of a command window, used to check
+      * command bandwidth
+diff --git a/src/python/gem5/components/cachehierarchies/classic/private_l1_shared_l2_cache_hierarchy.py b/src/python/gem5/components/cachehierarchies/classic/private_l1_shared_l2_cache_hierarchy.py
+index c3c8df4..e1f4388 100644
+--- a/src/python/gem5/components/cachehierarchies/classic/private_l1_shared_l2_cache_hierarchy.py
++++ b/src/python/gem5/components/cachehierarchies/classic/private_l1_shared_l2_cache_hierarchy.py
+@@ -139,6 +139,14 @@ class PrivateL1SharedL2CacheHierarchy(
+         self.l2bus = L2XBar()
+         self.l2cache = L2Cache(size=self._l2_size, assoc=self._l2_assoc)
+ 
++        # Problem 2: optional prefetcher override taken from core params.
++        cores = board.get_processor().get_cores()
++        for i, cpu in enumerate(cores):
++            _p2_set_prefetcher(self.l1dcaches[i], cpu, "p2L1DPf")
++        _p2_set_prefetcher(self.l2cache, cores[0], "p2L2Pf")
++        _p2_set_mem_jitter(board, cores[0])
++        _p2_set_l2_size(self.l2cache, cores[0])
++
+         if board.has_coherent_io():
+             self._setup_io_cache(board)
+ 
+@@ -191,3 +199,71 @@ class PrivateL1SharedL2CacheHierarchy(
+         )
+         self.iocache.mem_side = self.membus.cpu_side_ports
+         self.iocache.cpu_side = board.get_mem_side_coherent_io_port()
++
++
++_P2_PF_ALIASES = {
++    "stride": "StridePrefetcher",
++    "tagged": "TaggedPrefetcher",
++    "bop": "BOPPrefetcher",
++    "spp": "SignaturePathPrefetcher",
++    "sppv2": "SignaturePathPrefetcherV2",
++    "ampm": "AMPMPrefetcher",
++    "dcpt": "DCPTPrefetcher",
++    "isb": "IrregularStreamBufferPrefetcher",
++    "stems": "STeMSPrefetcher",
++    "imp": "IndirectMemoryPrefetcher",
++    "sms": "SmsPrefetcher",
++    "fdp": "FeedbackStreamPrefetcher",
++}
++
++
++def _p2_set_l2_size(cache, cpu) -> None:
++    """Problem 2: optional shared-L2 size override (sensitivity runs only)."""
++    kb = int(getattr(cpu.get_simobject(), "p2L2SizeKB", 0) or 0)
++    if kb:
++        cache.size = f"{kb}KiB"
++
++
++def _p2_set_mem_jitter(board, cpu) -> None:
++    """Problem 2: optional DRAM response jitter (variability runs only)."""
++    sim = cpu.get_simobject()
++    jitter = int(getattr(sim, "p2MemJitterPs", 0) or 0)
++    if not jitter:
++        return
++    seed = int(getattr(sim, "p2MemJitterSeed", 1) or 1)
++    for ctrl in board.get_memory().get_memory_controllers():
++        ctrl.p2_jitter = f"{jitter}ps"
++        ctrl.p2_jitter_seed = seed
++
++
++def _p2_set_prefetcher(cache, cpu, param: str) -> None:
++    """Problem 2: replace ``cache.prefetcher`` according to a core parameter.
++
++    The spec is "<name>[:key=value,...]"; "none" removes the prefetcher and
++    an empty spec (the default) leaves the stock configuration untouched.
++    """
++    import m5.objects
++    from m5.params import NULL
++
++    spec = str(getattr(cpu.get_simobject(), param, "") or "")
++    if not spec:
++        return
++    name, _, args = spec.partition(":")
++    if name == "none":
++        cache.prefetcher = NULL
++        return
++    kwargs = {}
++    for item in filter(None, args.split(",")):
++        key, value = item.split("=", 1)
++        if value in ("True", "False"):
++            kwargs[key] = value == "True"
++        else:
++            try:
++                kwargs[key] = int(value)
++            except ValueError:
++                kwargs[key] = value
++    cls = getattr(m5.objects, _P2_PF_ALIASES.get(name, name))
++    cache.prefetcher = cls(**kwargs)
++    if kwargs.get("use_virtual_addresses", False):
++        # Virtual-address prefetching needs the core's MMU for translation.
++        cache.prefetcher.registerMMU(cpu.get_mmu())

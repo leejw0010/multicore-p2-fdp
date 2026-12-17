@@ -1,0 +1,12 @@
+# Recorded 2026-12-01T05:09:33+00:00 on multicore-vm (8 vCPU, 31 GiB RAM, no /dev/kvm)
+host_os: Ubuntu 22.04.5 LTS, kernel 6.8.0-1074-gcp
+docker: Docker version 29.1.3, build 29.1.3-0ubuntu3~22.04.2
+compose: Docker Compose version 2.40.3+ds1-0ubuntu1~22.04.1
+base_image: ghcr.io/gem5/ubuntu-24.04_all-dependencies:v25-1@sha256:a06a11d9371dc7c27448bc15375e95a8507013cb72b42eb6125b9b4760f2a7a1
+simulator_image: sha256:e63b27dda5167bb52a058a9ae331831c36d44581f28dee241ee811a37c60b024
+gem5: v25.1.0.1 = c8222cc67a399bfc01e8658dd14b30d5bfd634f9, build/X86/gem5.opt sha256 837cdef853a1c79d…
+mcpat: 74d4759f3ba2dff8f5a69e07a68efdb46b42fb8c
+hotspot: v7.0 = 9f92256f7a45db6057c809e94fcd224ddad9157a
+kernel: vmlinux-4.19.83 md5 28228eac2eea81ee3ce36305b7641c18
+disk: parsec.img (from parsec.img.gz, md5 19131e62c5b10f137948ec5975391477, verified by install.sh), 25769803776 bytes
+team_reference: hyoungjoojin/multicore-computing-project @ 4d4ecb1
