@@ -1,6 +1,6 @@
 # Problem 2: FDP 프리페처 실험 (Team 8)
 
-보고서 2.4절(공유 L2의 Feedback Directed Prefetching 개선)의 코드, 설정, 결과 자료입니다.
+보고서 2.4–2.6절(공유 L2의 Feedback Directed Prefetching 개선)의 코드, 설정, 결과 자료입니다.
 
 ## 폴더
 
